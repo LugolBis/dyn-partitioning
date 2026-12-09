@@ -83,6 +83,7 @@ dependencies = [
 name = "dyn-partitioning"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "smartnode",
 ]
 
