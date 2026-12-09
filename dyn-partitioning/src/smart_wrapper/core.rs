@@ -1,3 +1,4 @@
+use serde::Deserialize;
 /// A wrapper developped on top of `smartnode` to extend and simulate
 /// the behavior of SmartNode rebalancing
 use smartnode::network::Network;
@@ -33,7 +34,7 @@ pub struct NodeMeta {
     pub breach_streak: Vec<Option<u8>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub enum SmartStrategy {
     /// Original SmartNode impl : we only migrate the data to the successor.\
     /// We suppose here that we have access to the Global statistics of data distribution
