@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 smartnode = { workspace = true }
 serde.workspace = true
+serde_yaml.workspace = true
