@@ -32,8 +32,6 @@ pub struct NodeMeta {
     pub objects_count: Vec<u64>,
     /// $L_n = |O_n| - T/N$
     pub l_imb: Vec<f64>,
-    /// $M_(n)(t) = |O_n^(m_"ub")(t)| + |O_n^(m_"lb")(t)|$
-    pub migration_cost: Vec<u64>,
     /// Consecutive rounds with load > Lhigh
     pub breach_streak: Vec<Option<u8>>,
 }
