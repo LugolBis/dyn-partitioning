@@ -4,7 +4,7 @@ use std::{fs::File, path::PathBuf};
 
 use smartnode::config::{DatasetConfig, ExperimentConfig, NetworkConfig, OutputConfig, SfcConfig};
 
-use crate::smart_wrapper::core::SmartStrategy;
+use crate::smart_wrapper::models::SmartStrategy;
 
 #[derive(Debug, Deserialize)]
 pub struct DataConfig {
