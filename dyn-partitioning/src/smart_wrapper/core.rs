@@ -38,10 +38,10 @@ pub struct NodeMeta {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub enum SmartStrategy {
-    /// Original SmartNode impl : we only migrate the data to the successor.\
+    /// Original SmartNode impl : we only migrate the hotspots data to their successor.\
     /// We suppose here that we have access to the Global statistics of data distribution
     SuccessorOnly,
-    /// Migrate the data of hotspots on both Successor/Predecessor based on the percent took in input.\
+    /// Migrate the hotspots data on both Successor/Predecessor based on the percent took in input.\
     /// We suppose here that we have access to the Global statistics of data distribution
     SuccessorPredecessor(f64, f64),
     /// Compute the Global statistics to target the ideal node position / key bounds.
