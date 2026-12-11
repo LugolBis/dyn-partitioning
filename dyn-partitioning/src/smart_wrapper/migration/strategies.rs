@@ -78,7 +78,7 @@ impl DynSmart {
         applied
     }
 
-    fn migrate_both(
+    pub(super) fn migrate_both(
         &mut self,
         loads: &mut [u64],
         percent_succ: f64,

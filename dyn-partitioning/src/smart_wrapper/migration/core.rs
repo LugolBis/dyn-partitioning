@@ -65,9 +65,10 @@ impl DynSmart {
                 self.migrate_neighbors(&mut loads, &params, neighs),
                 Some(neighs),
             ),
-            SmartStrategy::SuccessorPredecessor(_, _) => {
-                unimplemented!("SuccessorPredecessor migration is not implemented yet")
-            }
+            SmartStrategy::SuccessorPredecessor(percent_succ, percent_pred) => (
+                self.migrate_both(&mut loads, percent_succ, percent_pred, &params),
+                None,
+            ),
         };
 
         self.finish_rebalance(&params, loads_before, loads, applied, neighs)
