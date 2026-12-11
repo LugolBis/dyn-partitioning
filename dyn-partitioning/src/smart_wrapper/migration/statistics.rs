@@ -1,0 +1,156 @@
+//! Loads setter, log of the round, hotspot thresholds and report.
+
+use std::collections::BTreeSet;
+
+use super::{apply::Applied, core::MigrationReport};
+use crate::smart_wrapper::{
+    core::DynSmart,
+    models::{Migration, MigrationParams},
+};
+
+impl DynSmart {
+    /// Setter of the loads. They are not stored: `get_loads()` reads the last closed round of `meta`,
+    /// so setting them means closing that round again (`update_node_meta` with the strategy's
+    /// statistics). The last round is replaced, not appended; if no round was closed yet one is opened.
+    /// Hence the breach streak is recomputed from the round before: it restarts for the nodes that
+    /// are no longer over Lhigh.
+    pub(in crate::smart_wrapper) fn set_loads(&mut self, high_ratio: f64, loads: Vec<u64>) {
+        debug_assert_eq!(loads.len(), self.meta.len());
+        if self.meta.iter().any(|meta| !meta.objects_count.is_empty()) {
+            for meta in self.meta.iter_mut() {
+                meta.objects_count.pop();
+                meta.l_imb.pop();
+                meta.breach_streak.pop();
+            }
+        }
+        self.update_node_meta(high_ratio, loads);
+    }
+
+    /// Sync the ring, log the round and build the report.
+    pub(super) fn finish_rebalance(
+        &mut self,
+        params: &MigrationParams,
+        loads_before: Vec<u64>,
+        loads_after: Vec<u64>,
+        applied: Applied,
+        neighs: Option<usize>,
+    ) -> MigrationReport {
+        let Applied {
+            migrations,
+            relocated,
+        } = applied;
+
+        let triggered = !migrations.is_empty();
+        let objects_moved = migrations.iter().map(|migration| migration.cost).sum();
+        let cuts_moved = migrations
+            .iter()
+            .map(|migration| migration.from.min(migration.to))
+            .collect::<BTreeSet<_>>()
+            .len();
+        let count = migrations.len();
+
+        if triggered {
+            self.sync_ring();
+            self.epoch += 1;
+            self.current_round_slot().extend(migrations);
+            self.set_loads(params.high_ratio, loads_after.clone());
+        }
+
+        MigrationReport {
+            triggered,
+            migrations: count,
+            cuts_moved,
+            objects_moved,
+            objects_relocated: relocated,
+            unresolved: Self::hotspots(&loads_after, params, neighs),
+            loads_before,
+            loads_after,
+        }
+    }
+
+    /// `self.migrations` has one slot per closed round of `meta`, whatever calls `ingest` /
+    /// `insert_routed` did or did not create. Returns the slot of the current (last) round.
+    pub(super) fn current_round_slot(&mut self) -> &mut Vec<Migration> {
+        let rounds = self.meta.first().map_or(0, |meta| meta.objects_count.len());
+        let slot = rounds.max(1) - 1;
+
+        if self.migrations.len() <= slot {
+            self.migrations.resize_with(slot + 1, Vec::new);
+        }
+        &mut self.migrations[slot]
+    }
+
+    #[inline]
+    pub(super) fn align_migration_slots(&mut self) {
+        let _ = self.current_round_slot();
+    }
+
+    /// Nodes over Lhigh (global mean, or the mean of the key window for `Neighbors`).
+    pub(super) fn hotspots(
+        loads: &[u64],
+        params: &MigrationParams,
+        neighs: Option<usize>,
+    ) -> Vec<usize> {
+        (0..loads.len())
+            .filter(|&index| {
+                let l_high = match neighs {
+                    None => Self::global_l_high(loads, params.high_ratio),
+                    Some(neighbors) => {
+                        Self::window_l_high(loads, index, neighbors, params.high_ratio).0
+                    }
+                };
+                loads[index] > l_high
+            })
+            .collect()
+    }
+
+    /// A hotspot is treated only if its breach streak (last closed round) is long enough.
+    pub(super) fn streak_ok(&self, index: usize, min_streak: u8) -> bool {
+        min_streak == 0
+            || self.meta[index]
+                .breach_streak
+                .last()
+                .copied()
+                .flatten()
+                .is_some_and(|streak| streak >= min_streak)
+    }
+
+    #[inline]
+    pub(super) fn global_l_high(loads: &[u64], high_ratio: f64) -> u64 {
+        let mean = loads.iter().sum::<u64>() as f64 / loads.len() as f64;
+        (mean * high_ratio).ceil() as u64
+    }
+
+    /// `(Lhigh, mean, first, last)` of the key window of `index`.
+    pub(super) fn window_l_high(
+        loads: &[u64],
+        index: usize,
+        neighs: usize,
+        high_ratio: f64,
+    ) -> (u64, f64, usize, usize) {
+        let (first, last) = Self::key_window(index, loads.len(), neighs);
+        let mean = loads[first..=last].iter().sum::<u64>() as f64 / (last - first + 1) as f64;
+        ((mean * high_ratio).ceil() as u64, mean, first, last)
+    }
+
+    #[inline]
+    /// Window of a node in key order (no wrap-around: migrations never cross the ring edge).
+    pub(super) fn key_window(index: usize, num_nodes: usize, neighs: usize) -> (usize, usize) {
+        (
+            index.saturating_sub(neighs),
+            index.saturating_add(neighs).min(num_nodes - 1),
+        )
+    }
+
+    /// Sorted keys of the objects stored by the nodes `first..=last`.
+    pub(super) fn sorted_keys(&self, first: usize, last: usize) -> Vec<u64> {
+        let mut keys = Vec::new();
+        for index in first..=last {
+            for bucket in self.net.nodes[index].storage.values() {
+                keys.extend(bucket.iter().map(|segment| segment.sfc_key));
+            }
+        }
+        keys.sort_unstable();
+        keys
+    }
+}
