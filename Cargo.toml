@@ -7,3 +7,5 @@ smartnode = { path = "smartnode" }
 dyn-partitioning = { path = "dyn-partitioning" }
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = { version = "0.9.34-deprecated" }
+rand = "0.9.2"
+chrono = { version = "0.4.42", features = ["clock", "std"] }
