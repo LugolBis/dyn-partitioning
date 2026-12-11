@@ -56,6 +56,18 @@ pub struct RangeHits<'a> {
     pub hops: usize,
 }
 
+/// Parameters of one rebalancing.
+#[derive(Debug, Clone, Copy)]
+pub struct MigrationParams {
+    /// lower ratio of the SmartNode band (only used by `Neighbors`, like `SmartDirect::finalize`).
+    pub low_ratio: f64,
+    /// Lhigh = ceil(mean · θhigh).
+    pub high_ratio: f64,
+    /// A node is a hotspot to treat only if its breach streak (last `ingest`) is >= this value.
+    /// 0 = ignore the streak : every node currently over Lhigh is treated.
+    pub min_streak: u8,
+}
+
 impl KeyBound {
     #[inline]
     pub fn contains(&self, key: u64) -> bool {
@@ -85,5 +97,15 @@ impl NodeMeta {
         self.objects_count.push(obj_loaded);
         self.l_imb.push(obj_loaded as f64 - mean);
         self.breach_streak.push(streak);
+    }
+}
+
+impl Default for MigrationParams {
+    fn default() -> Self {
+        Self {
+            low_ratio: 0.99,
+            high_ratio: 1.05,
+            min_streak: 0,
+        }
     }
 }

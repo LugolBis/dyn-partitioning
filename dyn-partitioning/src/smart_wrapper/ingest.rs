@@ -12,7 +12,7 @@ impl DynSmart {
     /// Ownership is resolved on `bounds` (not through Chord), so it stays correct even when
     /// `fingers_stale` is true. A key shared by several nodes goes to the least loaded one.
     /// Then the round is closed: per-node load history, imbalance, breach streak.
-    pub fn ingest(&mut self, hight_ratio: f64, buffer: Vec<Segment>) {
+    pub fn ingest(&mut self, high_ratio: f64, buffer: Vec<Segment>) {
         // Loads from the last closed round.
         let mut loads: Vec<u64> = self.get_loads();
 
@@ -32,19 +32,19 @@ impl DynSmart {
             self.update_observed(key);
         }
 
-        self.update_node_meta(hight_ratio, loads);
+        self.update_node_meta(high_ratio, loads);
     }
 
     /// Equivalent of `Network::insert` : route from `entry`, store on the owner, return the hops.
     /// When the key is shared, the segment goes to the least loaded candidate, reached by walking the
     /// successor chain from the first candidate (1 hop per step). Needs fresh fingers.
-    pub fn insert_routed(&mut self, entry: usize, segment: Segment, hight_ratio: f64) -> usize {
+    pub fn insert_routed(&mut self, entry: usize, segment: Segment, high_ratio: f64) -> usize {
         let (first, hops) = self.lookup(entry, segment.sfc_key);
         let index = self.place(segment);
 
         let mut loads = self.get_loads();
         loads[index] += 1;
-        self.update_node_meta(hight_ratio, loads);
+        self.update_node_meta(high_ratio, loads);
         debug_assert!(
             index >= first,
             "owner {index} is before the first candidate {first}"
@@ -71,7 +71,7 @@ impl DynSmart {
     }
 
     /// Compute `NodeMeta` statistics based on the `strategy`.
-    pub fn update_node_meta(&mut self, hight_ratio: f64, loads: Vec<u64>) {
+    pub fn update_node_meta(&mut self, high_ratio: f64, loads: Vec<u64>) {
         let num_nodes = self.net.nodes.len();
 
         match self.strategy {
@@ -80,7 +80,7 @@ impl DynSmart {
             | SmartStrategy::SuccessorPredecessor(_, _) => {
                 let total: u64 = loads.iter().sum();
                 let mean = total as f64 / num_nodes as f64;
-                let l_high = (mean * hight_ratio).ceil() as u64;
+                let l_high = (mean * high_ratio).ceil() as u64;
 
                 for (meta, obj_loaded) in self.meta.iter_mut().zip(&loads) {
                     meta.update_ingest(*obj_loaded, l_high, mean);
@@ -92,7 +92,7 @@ impl DynSmart {
                     let window = Self::window_indices(index, num_nodes, neighs);
                     let total: u64 = window.iter().map(|&idx| loads[idx]).sum();
                     let mean = total as f64 / window.len() as f64;
-                    let l_high = (mean * hight_ratio).ceil() as u64;
+                    let l_high = (mean * high_ratio).ceil() as u64;
 
                     self.meta[index].update_ingest(loads[index], l_high, mean);
                 }

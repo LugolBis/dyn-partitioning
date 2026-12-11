@@ -1,4 +1,4 @@
-//! Chord rooting
+//! Chord routing
 
 use std::ops::Range;
 
