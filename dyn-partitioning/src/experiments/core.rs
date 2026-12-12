@@ -10,7 +10,7 @@ use super::{
 
 use crate::{
     config::Config,
-    experiments::adapters::legacy_config,
+    experiments::{adapters::legacy_config, reader::ingest_fast_parquet},
     smart_wrapper::{
         core::DynSmart,
         models::{MigrationParams, SmartStrategy},
@@ -29,15 +29,7 @@ use smartnode::planner::{PlanResult, plan_window};
 use smartnode::query::QueryExecutor;
 use smartnode::sfc::build_sfc_params;
 
-pub fn run_experiment(cfg: &Config) {
-    if matches!(
-        cfg.placement.strategy,
-        SmartStrategy::SuccessorPredecessor(_, _)
-    ) {
-        eprintln!("placement.strategy=SuccessorPredecessor: its migration is not implemented yet");
-        return;
-    }
-
+pub fn run_experiment(cfg: &Config, memomry_optimization: bool) {
     // 1) output directory
     let run_dir = make_run_dir(cfg);
     println!("Output dir = {}", run_dir.display());
@@ -116,7 +108,15 @@ pub fn run_experiment(cfg: &Config) {
         );
         round += 1;
     };
-    let stats = ingest_parquet(
+
+    let fn_ingest = if memomry_optimization {
+        ingest_fast_parquet
+    } else {
+        ingest_parquet
+    };
+    println!("Ingest function used : {:?}", fn_ingest);
+
+    let stats = fn_ingest(
         cfg,
         &sfc_params,
         cfg.placement.rebalance_window,
