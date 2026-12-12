@@ -13,7 +13,7 @@ sfc:
   max_ranges: null # null
 
 data:
-  parquet_path: "geolife_clean.csv"
+  parquet_path: ".data/geolife"
   max_ingest: null # geolife_clean.csv 有 19632236 条记录,null 表示全部 ingest
 
 output:
