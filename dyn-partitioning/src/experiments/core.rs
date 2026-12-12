@@ -116,7 +116,12 @@ pub fn run_experiment(cfg: &Config) {
         );
         round += 1;
     };
-    let stats = ingest_parquet(cfg, &sfc_params, batch_rows(), &mut fn_round);
+    let stats = ingest_parquet(
+        cfg,
+        &sfc_params,
+        cfg.placement.rebalance_window,
+        &mut fn_round,
+    );
     println!("Inserted {} records in {} rounds.", stats.count, round);
 
     {
