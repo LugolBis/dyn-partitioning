@@ -17,7 +17,9 @@ use smartnode::node::Segment;
 use smartnode::sfc::{SfcParams, encode_point};
 
 use crate::config::Config;
-use crate::experiments::helpers::{parse_time, stable_u64_from_str, u64_to_ts_datum};
+use crate::experiments::helpers::{
+    get_parquets_from, parse_time, stable_u64_from_str, u64_to_ts_datum,
+};
 
 const COLUMN_TS_NAME: &str = "ts";
 
@@ -96,27 +98,7 @@ pub(super) fn ingest_parquet(
         path_dir.display()
     );
 
-    let parquet_paths = path_dir
-        .read_dir()
-        .expect(&format!("Error : cfg.data.parquet_path isn't a directory."))
-        .filter_map(|entry_res| {
-            if let Ok(entry) = entry_res {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .unwrap_or("")
-                    .ends_with(".parquet")
-                    && entry.file_type().map(|ftype| ftype.is_file()).is_ok()
-                {
-                    Some(entry.path())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<PathBuf>>();
+    let parquet_paths = get_parquets_from(path_dir);
 
     let mut stats = IngestStats::new();
     let mut seg_counter: HashMap<String, u32> = HashMap::new();
@@ -149,6 +131,88 @@ pub(super) fn ingest_parquet(
 
         // We ingest the segments
         fn_round(round);
+
+        ts_start = ts_window;
+    }
+
+    if stats.sample_keys.is_empty() && stats.count > 0 {
+        let (lat, lon) = (
+            (stats.lat_min + stats.lat_max) * 0.5,
+            (stats.lon_min + stats.lon_max) * 0.5,
+        );
+        stats
+            .sample_keys
+            .push(encode_point(sfc_params, lat, lon, stats.ts_min));
+    }
+    stats
+}
+
+/// Faster ingestion who load the entire dataset in memory, sort segments by `ts` and execute the window against it.\
+/// /!\ Use it only if you have enough RAM.
+pub(super) fn ingest_fast_parquet(
+    cfg: &Config,
+    sfc_params: &SfcParams,
+    rebalance_window: u64,
+    fn_round: &mut dyn FnMut(Vec<Segment>),
+) -> IngestStats {
+    let path_dir = PathBuf::from(&cfg.data.parquet_path);
+    println!(
+        "Loading parquet: {} (one round for each {rebalance_window})",
+        path_dir.display()
+    );
+
+    let parquet_paths = get_parquets_from(path_dir);
+
+    let mut stats = IngestStats::new();
+    let mut seg_counter: HashMap<String, u32> = HashMap::new();
+    let mut buffer: Vec<Segment> = Vec::new();
+
+    let mut context = Ctx {
+        sfc_params,
+        seg_counter: &mut seg_counter,
+        stats: &mut stats,
+        round: &mut buffer,
+    };
+
+    for path in parquet_paths {
+        let file = File::open(&path)
+            .unwrap_or_else(|err| panic!("Error : open parquet '{}': {err}", path.display()));
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "Error : Failed to instantiate the reader builder for '{}': {err}",
+                    path.display()
+                )
+            })
+            .build()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "Error : Failed to build the reader of the parquet file '{}': {err}",
+                    path.display()
+                )
+            });
+
+        process_batches(&path, reader, &mut context);
+    }
+
+    let (ts_min, ts_max) = cfg
+        .dataset
+        .time_range
+        .ok_or(())
+        .expect("Error: cfg.dataset.time_range is required");
+
+    buffer.sort_unstable_by(|seg_a, seg_b| seg_a.ts.cmp(&seg_b.ts));
+
+    let mut ts_start = ts_min - 1;
+    while ts_start < ts_max {
+        let ts_window = (ts_start + rebalance_window).min(ts_max);
+
+        let mut index_window = 0;
+        while buffer[index_window].ts <= ts_window {
+            index_window += 1;
+        }
+
+        fn_round(buffer.drain(..index_window).collect());
 
         ts_start = ts_window;
     }
