@@ -207,10 +207,7 @@ pub(super) fn ingest_fast_parquet(
     while ts_start < ts_max {
         let ts_window = (ts_start + rebalance_window).min(ts_max);
 
-        let mut index_window = 0;
-        while buffer[index_window].ts <= ts_window {
-            index_window += 1;
-        }
+        let index_window = buffer.partition_point(|seg| seg.ts <= ts_window);
 
         fn_round(buffer.drain(..index_window).collect());
 
