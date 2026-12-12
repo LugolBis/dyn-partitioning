@@ -1,17 +1,32 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::path::PathBuf;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, Datum, RecordBatch};
 use arrow::compute::cast;
+use arrow::compute::kernels::cmp::{gt, lt_eq};
 use arrow::datatypes::{DataType, Float64Type, Int64Type, Schema, TimeUnit};
 use chrono::{DateTime, Utc};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowPredicateFn, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder,
+    RowFilter,
+};
 
 use smartnode::node::Segment;
 use smartnode::sfc::{SfcParams, encode_point};
 
 use crate::config::Config;
-use crate::experiments::helpers::{parse_time, stable_u64_from_str};
+use crate::experiments::helpers::{parse_time, stable_u64_from_str, u64_to_ts_datum};
+
+const COLUMN_TS_NAME: &str = "ts";
+
+struct Ctx<'a> {
+    sfc_params: &'a SfcParams,
+    seg_counter: &'a mut HashMap<String, u32>,
+    stats: &'a mut IngestStats,
+    round: &'a mut Vec<Segment>,
+}
 
 pub(super) struct IngestStats {
     pub(super) count: usize,
@@ -72,53 +87,70 @@ impl Cols {
 pub(super) fn ingest_parquet(
     cfg: &Config,
     sfc_params: &SfcParams,
-    batch_rows: usize,
-    on_round: &mut dyn FnMut(Vec<Segment>),
+    rebalance_window: u64,
+    fn_round: &mut dyn FnMut(Vec<Segment>),
 ) -> IngestStats {
-    let path = &cfg.data.parquet_path;
-    println!("Loading parquet: {path} (one round every {batch_rows} rows)");
+    let path_dir = PathBuf::from(&cfg.data.parquet_path);
+    println!(
+        "Loading parquet: {} (one round for each {rebalance_window})",
+        path_dir.display()
+    );
 
-    let file = File::open(path).unwrap_or_else(|e| panic!("open parquet {path}: {e}"));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .expect("read parquet metadata")
-        .with_batch_size(64 * 1024)
-        .build()
-        .expect("build parquet reader");
+    let parquet_paths = path_dir
+        .read_dir()
+        .expect(&format!("Error : cfg.data.parquet_path isn't a directory."))
+        .filter_map(|entry_res| {
+            if let Ok(entry) = entry_res {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .unwrap_or("")
+                    .ends_with(".parquet")
+                    && entry.file_type().map(|ftype| ftype.is_file()).is_ok()
+                {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<PathBuf>>();
 
-    let limit = match cfg.data.max_ingest {
-        Some(n) if n > 0 => n,
-        _ => usize::MAX,
-    };
     let mut stats = IngestStats::new();
     let mut seg_counter: HashMap<String, u32> = HashMap::new();
-    let mut cols: Option<Cols> = None;
-    let mut round: Vec<Segment> = Vec::with_capacity(batch_rows.min(limit));
 
-    'batches: for batch in reader {
-        let batch = match batch {
-            Ok(batch) => batch,
-            Err(e) => {
-                eprintln!("[warn] skip a parquet batch: {e}");
-                continue;
-            }
+    let (ts_min, ts_max) = cfg
+        .dataset
+        .time_range
+        .ok_or(())
+        .expect("Error: cfg.dataset.time_range is required");
+
+    let mut ts_start = ts_min - 1;
+    while ts_start < ts_max - rebalance_window {
+        let mut round: Vec<Segment> = Vec::new();
+        let mut context = Ctx {
+            sfc_params: &sfc_params,
+            seg_counter: &mut seg_counter,
+            stats: &mut stats,
+            round: &mut round,
         };
-        let cols = cols.get_or_insert_with(|| Cols::resolve(&batch.schema()));
-        if !read_batch(
-            &batch,
-            cols,
-            sfc_params,
-            &mut seg_counter,
-            &mut stats,
-            limit,
-            batch_rows,
-            &mut round,
-            on_round,
-        ) {
-            break 'batches;
-        }
-    }
-    if !round.is_empty() {
-        on_round(round);
+
+        let ts_window = ts_start + rebalance_window;
+
+        process_window(
+            &parquet_paths,
+            ts_start,
+            ts_window,
+            COLUMN_TS_NAME,
+            &mut context,
+        );
+
+        // We ingest the segments
+        fn_round(round);
+
+        ts_start = ts_window;
     }
 
     if stats.sample_keys.is_empty() && stats.count > 0 {
@@ -133,19 +165,130 @@ pub(super) fn ingest_parquet(
     stats
 }
 
-/// Convert one arrow batch into segments. Returns false once `limit` rows are ingested.
+#[inline]
+fn process_window(
+    parquet_paths: &Vec<PathBuf>,
+    ts_start: u64,
+    ts_window: u64,
+    column_name: &str,
+    context: &mut Ctx<'_>,
+) {
+    for path in parquet_paths {
+        let reader = build_reader(path, ts_start, ts_window, column_name);
+        process_batches(path, reader, context);
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn read_batch(
-    batch: &RecordBatch,
-    cols: &Cols,
-    sfc_params: &SfcParams,
-    seg_counter: &mut HashMap<String, u32>,
-    stats: &mut IngestStats,
-    limit: usize,
-    batch_rows: usize,
-    round: &mut Vec<Segment>,
-    on_round: &mut dyn FnMut(Vec<Segment>),
-) -> bool {
+fn process_batches(path: &PathBuf, reader: ParquetRecordBatchReader, context: &mut Ctx<'_>) {
+    for batch_res in reader.into_iter() {
+        match batch_res {
+            Ok(batch) => {
+                let cols = Cols::resolve(&batch.schema());
+                read_batch(&batch, &cols, context);
+            }
+            Err(err) => eprintln!(
+                "Error : the following error occur while processing a batch of '{}' : {}",
+                path.display(),
+                err
+            ),
+        }
+    }
+}
+
+/// Build a reader keeping only the rows where `ts_start < column_name <= ts_window`.
+///
+/// # Panics
+/// Panics if the file can't be opened or read, if the column doesn't exist or
+/// isn't a timestamp, or if a bound doesn't fit in an `i64`.
+#[inline]
+fn build_reader(
+    path: &PathBuf,
+    ts_start: u64,
+    ts_window: u64,
+    column_name: &str,
+) -> ParquetRecordBatchReader {
+    let file = File::open(&path)
+        .unwrap_or_else(|e| panic!("Error : open parquet '{}': {e}", path.display()));
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).unwrap_or_else(|e| {
+        panic!(
+            "Error : Failed to instantiate the reader builder for '{}': {e}",
+            path.display()
+        )
+    });
+
+    let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+
+    let (col_name, unit, tz) = {
+        let field = builder
+            .schema()
+            .fields()
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(column_name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Error : The column '{column_name}' isn't in the schema of '{}'",
+                    path.display()
+                )
+            });
+
+        match field.data_type() {
+            DataType::Timestamp(unit, tz) => (field.name().clone(), *unit, tz.clone()),
+            other => panic!(
+                "Error : unexpected type '{other:?}' for the column '{column_name}' in '{}'",
+                path.display()
+            ),
+        }
+    };
+
+    // Anticipated validation
+    for (name, value) in [("ts_start", ts_start), ("ts_window", ts_window)] {
+        u64_to_ts_datum(value, unit, tz.clone()).unwrap_or_else(|e| {
+            panic!("Error : Failed to convert {name}={value} as an Arrow Timestamp: {e}")
+        });
+    }
+
+    let mask = ProjectionMask::columns(&schema_descr, [col_name.as_str()]);
+
+    let tz_min = tz.clone();
+    let predicate_ts_min = ArrowPredicateFn::new(mask.clone(), move |batch: RecordBatch| {
+        let bound = u64_to_ts_datum(ts_start, unit, tz_min.clone())?;
+        let column: &dyn Datum = batch.column(0);
+        gt(column, bound.as_ref())
+    });
+
+    let tz_max = tz;
+    let predicate_ts_max = ArrowPredicateFn::new(mask, move |batch: RecordBatch| {
+        let bound = u64_to_ts_datum(ts_window, unit, tz_max.clone())?;
+        let column: &dyn Datum = batch.column(0);
+        lt_eq(column, bound.as_ref())
+    });
+
+    let predicates: Vec<Box<dyn ArrowPredicate>> =
+        vec![Box::new(predicate_ts_min), Box::new(predicate_ts_max)];
+
+    builder
+        .with_row_filter(RowFilter::new(predicates))
+        .build()
+        .unwrap_or_else(|e| {
+            panic!(
+                "Error : Failed to build the reader of the parquet file '{}': {e}",
+                path.display()
+            )
+        })
+}
+
+/// Convert one arrow batch into segments. Returns false once `limit` rows are ingested.
+fn read_batch(batch: &RecordBatch, cols: &Cols, context: &mut Ctx<'_>) {
+    let Ctx {
+        sfc_params,
+        seg_counter,
+        stats,
+        round,
+    } = context;
+
     let lat_ref = cast(batch.column(cols.lat), &DataType::Float64).expect("lat -> f64");
     let lon_ref = cast(batch.column(cols.lon), &DataType::Float64).expect("lon -> f64");
     let (lat_col, lon_col) = (
@@ -153,11 +296,11 @@ pub(super) fn read_batch(
         lon_ref.as_primitive::<Float64Type>(),
     );
 
-    let text = |index: Option<usize>| -> Option<ArrayRef> {
+    let fn_text = |index: Option<usize>| -> Option<ArrayRef> {
         index.map(|i| cast(batch.column(i), &DataType::Utf8).expect("column -> utf8"))
     };
-    let user_ref = text(cols.user);
-    let traj_ref = text(cols.traj);
+    let user_ref = fn_text(cols.user);
+    let traj_ref = fn_text(cols.traj);
     let user_col = user_ref.as_ref().map(|a| a.as_string::<i32>());
     let traj_col = traj_ref.as_ref().map(|a| a.as_string::<i32>());
 
@@ -182,23 +325,20 @@ pub(super) fn read_batch(
         ),
     };
 
-    for i in 0..batch.num_rows() {
-        if stats.count >= limit {
-            return false;
-        }
-        if lat_col.is_null(i) || lon_col.is_null(i) {
+    for index in 0..batch.num_rows() {
+        if lat_col.is_null(index) || lon_col.is_null(index) {
             continue;
         }
-        let (lat, lon) = (lat_col.value(i), lon_col.value(i));
+        let (lat, lon) = (lat_col.value(index), lon_col.value(index));
         if !lat.is_finite() || !lon.is_finite() {
             continue;
         }
 
         let (ts, dt_str): (u64, String) = match per_second {
-            Some(per_second) if !dt_ref.is_null(i) => {
+            Some(per_second) if !dt_ref.is_null(index) => {
                 let secs = dt_ref
                     .as_primitive::<Int64Type>()
-                    .value(i)
+                    .value(index)
                     .div_euclid(per_second);
                 let text = DateTime::<Utc>::from_timestamp(secs, 0)
                     .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
@@ -208,18 +348,18 @@ pub(super) fn read_batch(
             Some(_) => (0, String::new()),
             None => {
                 let text = dt_ref.as_string::<i32>();
-                let s = if text.is_null(i) {
+                let s = if text.is_null(index) {
                     ""
                 } else {
-                    text.value(i).trim()
+                    text.value(index).trim()
                 };
                 (parse_time(s), s.to_string())
             }
         };
 
         let pick = |col: &Option<&arrow::array::StringArray>| -> String {
-            col.filter(|a| !a.is_null(i))
-                .map_or(String::new(), |a| a.value(i).trim().to_string())
+            col.filter(|a| !a.is_null(index))
+                .map_or(String::new(), |a| a.value(index).trim().to_string())
         };
         let user_str = pick(&user_col);
         let traj_str = pick(&traj_col);
@@ -259,10 +399,5 @@ pub(super) fn read_batch(
         stats.lon_max = stats.lon_max.max(lon);
         stats.ts_min = stats.ts_min.min(ts);
         stats.ts_max = stats.ts_max.max(ts);
-
-        if round.len() >= batch_rows {
-            on_round(std::mem::replace(round, Vec::with_capacity(batch_rows)));
-        }
     }
-    true
 }
