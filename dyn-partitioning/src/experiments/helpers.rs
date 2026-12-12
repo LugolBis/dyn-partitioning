@@ -101,14 +101,27 @@ pub(super) fn parse_time(s: &str) -> u64 {
     0
 }
 
+/// Convert the `seconds` (epoch UTC) to a Datum based with the same unit as `unit`.
 pub(super) fn u64_to_ts_datum(
-    value: u64,
+    seconds: u64,
     unit: TimeUnit,
     tz: Option<Arc<str>>,
 ) -> Result<Box<dyn Datum>, ArrowError> {
-    let v = i64::try_from(value).map_err(|_| {
-        ArrowError::InvalidArgumentError(format!("timestamp u64 {value} is greater than i64::MAX"))
-    })?;
+    let factor: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+
+    let v = i64::try_from(seconds)
+        .ok()
+        .and_then(|s| s.checked_mul(factor))
+        .ok_or_else(|| {
+            ArrowError::InvalidArgumentError(format!(
+                "timestamp {seconds}s does not fit in i64 with unit {unit:?}"
+            ))
+        })?;
 
     Ok(match unit {
         TimeUnit::Second => Box::new(Scalar::new(

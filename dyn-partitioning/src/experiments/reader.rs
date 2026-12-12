@@ -128,7 +128,7 @@ pub(super) fn ingest_parquet(
         .expect("Error: cfg.dataset.time_range is required");
 
     let mut ts_start = ts_min - 1;
-    while ts_start < ts_max - rebalance_window {
+    while ts_start < ts_max {
         let mut round: Vec<Segment> = Vec::new();
         let mut context = Ctx {
             sfc_params: &sfc_params,
@@ -137,7 +137,7 @@ pub(super) fn ingest_parquet(
             round: &mut round,
         };
 
-        let ts_window = ts_start + rebalance_window;
+        let ts_window = (ts_start + rebalance_window).min(ts_max);
 
         process_window(
             &parquet_paths,
