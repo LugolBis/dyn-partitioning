@@ -67,6 +67,31 @@ pub(super) fn make_run_dir(cfg: &Config) -> PathBuf {
 }
 
 #[inline]
+pub(super) fn get_parquets_from(directory_path: PathBuf) -> Vec<PathBuf> {
+    directory_path
+        .read_dir()
+        .expect(&format!("Error : cfg.data.parquet_path isn't a directory."))
+        .filter_map(|entry_res| {
+            if let Ok(entry) = entry_res {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .unwrap_or("")
+                    .ends_with(".parquet")
+                    && entry.file_type().map(|ftype| ftype.is_file()).is_ok()
+                {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<PathBuf>>()
+}
+
+#[inline]
 pub(super) fn stable_u64_from_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in s.as_bytes() {
