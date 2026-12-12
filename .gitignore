@@ -1,6 +1,7 @@
 # dyn-partitioning
 .data
 *.pdf
+*.txt
 *.csv
 *.CSV
 
