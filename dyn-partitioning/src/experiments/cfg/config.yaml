@@ -26,6 +26,7 @@ placement:
   strategy: Global
   low_ratio: 0.99
   high_ratio: 1.05
+  rebalance_window: 10800
 
 experiment:
   stop_tail_bits: 6  # 表示最小区块边长

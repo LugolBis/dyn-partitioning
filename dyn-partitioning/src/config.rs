@@ -19,6 +19,7 @@ pub struct PlacementConfig {
     pub strategy: SmartStrategy,
     pub low_ratio: f64,
     pub high_ratio: f64,
+    pub rebalance_window: u64,
 }
 
 #[derive(Debug, Deserialize)]
