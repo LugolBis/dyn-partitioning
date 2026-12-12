@@ -304,26 +304,6 @@ fn export_csvs(run_dir: &Path, net: &DynSmart) {
         .ok();
     }
 
-    // node_dump.csv
-    let mut ndump = create_csv(run_dir, "node_dump.csv");
-    writeln!(ndump, "pnode_idx,node_id,key,user,traj_id,lat,lon,datetime").ok();
-    for (i, id, ..) in ranges.iter().copied() {
-        for seg in net.export_node_data(i) {
-            let mut it = seg.payload.split(',');
-            let user = it.next().unwrap_or("");
-            let datetime = it
-                .nth(3)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| seg.ts.to_string());
-            writeln!(
-                ndump,
-                "{},{},{},{},{},{},{},{}",
-                i, id, seg.sfc_key, user, seg.traj_id, seg.lat, seg.lon, datetime
-            )
-            .ok();
-        }
-    }
-
     // node_bounds.csv: owned bound (tiles [0, key_max]) and the same bound clamped to the ingested keys
     let mut f = create_csv(run_dir, "node_bounds.csv");
     writeln!(
@@ -355,23 +335,6 @@ fn export_csvs(run_dir: &Path, net: &DynSmart) {
                 f,
                 "{},{},{},{},{},{}",
                 round, m.from, m.to, m.cost, m.bound.lower, m.bound.upper
-            )
-            .ok();
-        }
-    }
-
-    // node_history.csv: per round and node
-    let mut f = create_csv(run_dir, "node_history.csv");
-    writeln!(f, "round,pnode_idx,objects_count,l_imb,breach_streak").ok();
-    for (idx, meta) in net.node_history().iter().enumerate() {
-        for round in 0..meta.objects_count.len() {
-            let streak = meta.breach_streak[round]
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            writeln!(
-                f,
-                "{},{},{},{:.3},{}",
-                round, idx, meta.objects_count[round], meta.l_imb[round], streak
             )
             .ok();
         }
