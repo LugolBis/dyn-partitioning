@@ -4,8 +4,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use arrow::error::ArrowError;
+use arrow::{
+    array::Datum,
+    datatypes::{DataType, Field, TimeUnit},
+};
+use arrow::{
+    array::{
+        PrimitiveArray, Scalar, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, TimestampSecondArray,
+    },
+    datatypes::ArrowTimestampType,
+};
 use chrono::{DateTime, Local, Utc};
 use rand::seq::SliceRandom;
+use std::sync::Arc;
 
 use smartnode::placement::Placement;
 
@@ -86,6 +99,31 @@ pub(super) fn parse_time(s: &str) -> u64 {
         }
     }
     0
+}
+
+pub(super) fn u64_to_ts_datum(
+    value: u64,
+    unit: TimeUnit,
+    tz: Option<Arc<str>>,
+) -> Result<Box<dyn Datum>, ArrowError> {
+    let v = i64::try_from(value).map_err(|_| {
+        ArrowError::InvalidArgumentError(format!("timestamp u64 {value} is greater than i64::MAX"))
+    })?;
+
+    Ok(match unit {
+        TimeUnit::Second => Box::new(Scalar::new(
+            TimestampSecondArray::from_value(v, 1).with_timezone_opt(tz),
+        )),
+        TimeUnit::Millisecond => Box::new(Scalar::new(
+            TimestampMillisecondArray::from_value(v, 1).with_timezone_opt(tz),
+        )),
+        TimeUnit::Microsecond => Box::new(Scalar::new(
+            TimestampMicrosecondArray::from_value(v, 1).with_timezone_opt(tz),
+        )),
+        TimeUnit::Nanosecond => Box::new(Scalar::new(
+            TimestampNanosecondArray::from_value(v, 1).with_timezone_opt(tz),
+        )),
+    })
 }
 
 pub(super) fn sanity_probe(net: &dyn Placement, sample_keys: &[u64]) {
