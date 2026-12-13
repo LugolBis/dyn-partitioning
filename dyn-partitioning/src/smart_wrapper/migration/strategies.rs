@@ -78,6 +78,9 @@ impl DynSmart {
         applied
     }
 
+    /// `SuccessorPredecessor(percent_succ, percent_pred)` : every hotspot migrate part of its excess
+    /// (load - mean) to its key successor and another one to its key predecessor, in one step (no
+    /// cascade: a neighbour that ends up over Lhigh is treated by the next rebalancing).
     pub(super) fn migrate_both(
         &mut self,
         loads: &mut [u64],
@@ -85,50 +88,73 @@ impl DynSmart {
         percent_pred: f64,
         params: &MigrationParams,
     ) -> Applied {
-        let num_nodes = self.net.nodes.len();
-        let mut counts = loads.to_vec();
+        let counts = self.plan_both(loads, percent_succ, percent_pred, params);
+        self.apply_counts(loads, &counts)
+    }
 
-        for (index, meta) in self.meta.iter().enumerate() {
-            if let Some(Some(streak)) = meta.breach_streak.last()
-                && *streak >= params.min_streak
-            {
-                let (migrate, from, to): (i64, usize, usize);
+    /// Compute count for `SuccessorPredecessor` strategy as follow :
+    ///  - Hotspot = over Lhigh (global mean) and breach streak long enough (like the other strategies),
+    ///  - The shares are `(percent_succ, percent_pred)` of the excess, clamped to [0, 1] and scaled
+    ///    down if they sum to more than 1; the first node (no predecessor) gives everything to its
+    ///    successor, the last node (no successor) everything to its predecessor,
+    ///  - The flow across a cut is `to_succ[i] - to_pred[i + 1]` : positive goes `i -> i + 1`,
+    ///    negative goes `i + 1 -> i`. A node that is not a hotspot never migrate anything.
+    pub(super) fn plan_both(
+        &self,
+        loads: &[u64],
+        percent_succ: f64,
+        percent_pred: f64,
+        params: &MigrationParams,
+    ) -> Vec<u64> {
+        let num_nodes = loads.len();
+        let mean = loads.iter().sum::<u64>() as f64 / num_nodes as f64;
+        let l_high = Self::global_l_high(loads, params.high_ratio);
 
-                if index == 0 {
-                    // Switch back to successor only for the first node
-                    let l_imb_succ = self.meta[index + 1].l_imb.last().unwrap_or(&0f64);
-                    let succ_want_migrate = l_imb_succ * percent_pred;
-                    migrate = (meta.l_imb.last().unwrap_or(&0f64).floor()
-                        - succ_want_migrate.floor()) as i64;
-                } else {
-                    // We compute only the successor migration because the previous iteration already compute the predecessor migration
-                    let l_imb_succ = self.meta[index + 1].l_imb.last().unwrap_or(&0f64);
-
-                    // Switch back to predecessor only for the last node
-                    let succ_percent = if index + 1 == num_nodes - 1 {
-                        1f64
-                    } else {
-                        percent_pred
-                    };
-                    let succ_want_migrate = l_imb_succ * succ_percent;
-                    migrate = (meta.l_imb.last().unwrap_or(&0f64).floor() * percent_succ
-                        - succ_want_migrate.floor()) as i64;
-                }
-
-                if migrate.abs() == 0 {
-                    continue;
-                } else if migrate > 0 {
-                    (from, to) = (index + 1, index);
-                } else {
-                    (from, to) = (index, index + 1);
-                }
-
-                counts[from] -= migrate as u64;
-                counts[to] += migrate as u64;
+        let fn_clean = |percent: f64| {
+            if percent.is_finite() {
+                percent.clamp(0.0, 1.0)
+            } else {
+                0.0
             }
+        };
+        let (percent_succ, percent_pred) = (fn_clean(percent_succ), fn_clean(percent_pred));
+        let scale = (percent_succ + percent_pred).max(1.0);
+        let (percent_succ, percent_pred) = (percent_succ / scale, percent_pred / scale);
+
+        let (mut to_succ, mut to_pred) = (vec![0u64; num_nodes], vec![0u64; num_nodes]);
+        for index in 0..num_nodes {
+            if loads[index] <= l_high || !self.streak_ok(index, params.min_streak) {
+                continue;
+            }
+
+            let excess = (loads[index] as f64 - mean).max(0.0);
+            let (succ, pred) = if index == 0 {
+                (1.0, 0.0)
+            } else if index == num_nodes - 1 {
+                (0.0, 1.0)
+            } else {
+                (percent_succ, percent_pred)
+            };
+
+            to_succ[index] = (excess * succ).floor() as u64;
+            to_pred[index] = (excess * pred).floor() as u64;
         }
 
-        self.apply_counts(loads, &counts)
+        let mut delta = vec![0i128; num_nodes];
+        for cut in 0..num_nodes - 1 {
+            let flow = to_succ[cut] as i128 - to_pred[cut + 1] as i128;
+            delta[cut] -= flow;
+            delta[cut + 1] += flow;
+        }
+
+        loads
+            .iter()
+            .zip(&delta)
+            .map(|(&load, &shift)| {
+                u64::try_from(load as i128 + shift)
+                    .expect("a node never migrate more than its excess")
+            })
+            .collect()
     }
 }
 
