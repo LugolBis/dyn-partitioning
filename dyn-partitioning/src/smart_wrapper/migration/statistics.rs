@@ -105,14 +105,13 @@ impl DynSmart {
     }
 
     /// A hotspot is treated only if its breach streak (last closed round) is long enough.
-    pub(super) fn streak_ok(&self, index: usize, min_streak: u8) -> bool {
-        min_streak == 0
-            || self.meta[index]
-                .breach_streak
-                .last()
-                .copied()
-                .flatten()
-                .is_some_and(|streak| streak >= min_streak)
+    pub(super) fn is_hotspot(&self, index: usize, min_streak: u8) -> bool {
+        self.meta[index]
+            .breach_streak
+            .last()
+            .copied()
+            .flatten()
+            .is_some_and(|streak| streak >= min_streak)
     }
 
     #[inline]

@@ -10,18 +10,12 @@ impl DynSmart {
     pub(super) fn plan_successor_only(&self, loads: &[u64], params: &MigrationParams) -> Vec<u64> {
         let l_high = Self::global_l_high(loads, params.high_ratio);
         let mut counts = loads.to_vec();
-        let mut received = 0u64;
 
         for index in 0..counts.len() - 1 {
-            // a node that just received objects is treated even if its own streak is too short
-            let eligible = received > 0 || self.streak_ok(index, params.min_streak);
-            if counts[index] > l_high && eligible {
+            if self.is_hotspot(index, params.min_streak) {
                 let excess = counts[index] - l_high;
                 counts[index] = l_high;
                 counts[index + 1] += excess;
-                received = excess;
-            } else {
-                received = 0;
             }
         }
         counts
@@ -30,9 +24,7 @@ impl DynSmart {
     /// `Global`: equi-depth counts (T/N per node, remainder spread) as soon as one hotspot has to be
     /// treated, `None` otherwise. The ideal bounds follow from the key distribution of the objects.
     pub(super) fn plan_global(&self, loads: &[u64], params: &MigrationParams) -> Option<Vec<u64>> {
-        let l_high = Self::global_l_high(loads, params.high_ratio);
-        let triggered = (0..loads.len())
-            .any(|index| loads[index] > l_high && self.streak_ok(index, params.min_streak));
+        let triggered = (0..loads.len()).any(|index| self.is_hotspot(index, params.min_streak));
 
         if !triggered {
             return None;
@@ -60,7 +52,7 @@ impl DynSmart {
         for index in 0..loads.len() {
             let (l_high, mean, first, last) =
                 Self::window_l_high(loads, index, neighs, params.high_ratio);
-            if loads[index] <= l_high || !self.streak_ok(index, params.min_streak) {
+            if !self.is_hotspot(index, params.min_streak) {
                 continue;
             }
             let low = ((mean * params.low_ratio).floor() as u64).max(1);
@@ -107,8 +99,6 @@ impl DynSmart {
         params: &MigrationParams,
     ) -> Vec<u64> {
         let num_nodes = loads.len();
-        let mean = loads.iter().sum::<u64>() as f64 / num_nodes as f64;
-        let l_high = Self::global_l_high(loads, params.high_ratio);
 
         let fn_clean = |percent: f64| {
             if percent.is_finite() {
@@ -122,12 +112,12 @@ impl DynSmart {
         let (percent_succ, percent_pred) = (percent_succ / scale, percent_pred / scale);
 
         let (mut to_succ, mut to_pred) = (vec![0u64; num_nodes], vec![0u64; num_nodes]);
-        for index in 0..num_nodes {
-            if loads[index] <= l_high || !self.streak_ok(index, params.min_streak) {
+        for (index, meta) in self.meta.iter().enumerate() {
+            if !self.is_hotspot(index, params.min_streak) {
                 continue;
             }
 
-            let excess = (loads[index] as f64 - mean).max(0.0);
+            let l_imb = meta.l_imb.last().unwrap_or(&0f64);
             let (succ, pred) = if index == 0 {
                 (1.0, 0.0)
             } else if index == num_nodes - 1 {
@@ -136,8 +126,8 @@ impl DynSmart {
                 (percent_succ, percent_pred)
             };
 
-            to_succ[index] = (excess * succ).floor() as u64;
-            to_pred[index] = (excess * pred).floor() as u64;
+            to_succ[index] = (l_imb * succ).floor() as u64;
+            to_pred[index] = (l_imb * pred).floor() as u64;
         }
 
         let mut delta = vec![0i128; num_nodes];
