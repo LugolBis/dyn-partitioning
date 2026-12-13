@@ -23,7 +23,7 @@ network:
   num_nodes: 8192
 
 placement:
-  strategy: !SuccessorPredecessor [0.5, 0.5]
+  strategy: !SuccessorPredecessor [0.7, 0.3]
   low_ratio: 0.99
   high_ratio: 1.05
   rebalance_window: 10800
