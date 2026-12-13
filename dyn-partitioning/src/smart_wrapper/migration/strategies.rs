@@ -98,23 +98,24 @@ impl DynSmart {
                     // Switch back to successor only for the first node
                     let l_imb_succ = self.meta[index + 1].l_imb.last().unwrap_or(&0f64);
                     let succ_want_migrate = l_imb_succ * percent_pred;
-                    migrate = (meta.l_imb.last().unwrap_or(&0f64).ceil() - succ_want_migrate.ceil())
-                        as i64;
-                } else if index == num_nodes - 1 {
-                    // Switch back to predecessor only for the last node
-                    let l_imb_succ = self.meta[index - 1].l_imb.last().unwrap_or(&0f64);
-                    let pred_want_migrate = l_imb_succ * percent_pred;
-                    migrate = (meta.l_imb.last().unwrap_or(&0f64).ceil() - pred_want_migrate.ceil())
-                        as i64;
+                    migrate = (meta.l_imb.last().unwrap_or(&0f64).floor()
+                        - succ_want_migrate.floor()) as i64;
                 } else {
                     // We compute only the successor migration because the previous iteration already compute the predecessor migration
                     let l_imb_succ = self.meta[index + 1].l_imb.last().unwrap_or(&0f64);
-                    let succ_want_migrate = l_imb_succ * percent_pred;
-                    migrate = (meta.l_imb.last().unwrap_or(&0f64).ceil() * percent_succ
-                        - succ_want_migrate.ceil()) as i64;
+
+                    // Switch back to predecessor only for the last node
+                    let succ_percent = if index + 1 == num_nodes - 1 {
+                        1f64
+                    } else {
+                        percent_pred
+                    };
+                    let succ_want_migrate = l_imb_succ * succ_percent;
+                    migrate = (meta.l_imb.last().unwrap_or(&0f64).floor() * percent_succ
+                        - succ_want_migrate.floor()) as i64;
                 }
 
-                if migrate == 0 {
+                if migrate.abs() == 0 {
                     continue;
                 } else if migrate > 0 {
                     (from, to) = (index + 1, index);
