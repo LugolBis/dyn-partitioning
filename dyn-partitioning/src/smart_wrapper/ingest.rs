@@ -10,7 +10,8 @@ impl DynSmart {
     /// Write the segments of one batch (= one round) in the network, without any migration.
     ///
     /// Ownership is resolved on `bounds` (not through Chord), so it stays correct even when
-    /// `fingers_stale` is true. A key shared by several nodes goes to the least loaded one.
+    /// `fingers_stale` is true. A key shared by several nodes goes to the least loaded one
+    /// (ties -> the first one in ring order).
     /// Then the round is closed: per-node load history, imbalance, breach streak.
     pub fn ingest(&mut self, high_ratio: f64, buffer: Vec<Segment>) {
         // Loads from the last closed round.
@@ -20,7 +21,7 @@ impl DynSmart {
             let key = segment.sfc_key;
             let index = self
                 .candidates(key)
-                .min_by_key(|&idx| loads[idx]) // ties -> lowest index
+                .min_by_key(|&idx| loads[idx]) // ties -> first in ring order
                 .expect("candidates() is never empty");
 
             // Segment insertion in the ring
@@ -40,16 +41,16 @@ impl DynSmart {
     /// successor chain from the first candidate (1 hop per step). Needs fresh fingers.
     pub fn insert_routed(&mut self, entry: usize, segment: Segment, high_ratio: f64) -> usize {
         let (first, hops) = self.lookup(entry, segment.sfc_key);
+        debug_assert_eq!(self.candidates(segment.sfc_key).next(), Some(first));
         let index = self.place(segment);
 
         let mut loads = self.get_loads();
         loads[index] += 1;
         self.update_node_meta(high_ratio, loads);
-        debug_assert!(
-            index >= first,
-            "owner {index} is before the first candidate {first}"
-        );
-        hops + (index - first)
+
+        // successor steps from the first candidate (the run of candidates may cross `n-1 -> 0`)
+        let num_nodes = self.bounds.len();
+        hops + (index + num_nodes - first) % num_nodes
     }
 
     /// Store one segment on its owner and update the live counters. Returns the owner index.\
@@ -60,7 +61,7 @@ impl DynSmart {
 
         let index = self
             .candidates(key)
-            .min_by_key(|&idx| loads[idx]) // ties -> lowest index
+            .min_by_key(|&idx| loads[idx]) // ties -> first in ring order
             .expect("candidates() is never empty");
 
         self.net.nodes[index].insert(segment);
@@ -113,55 +114,82 @@ impl DynSmart {
         });
     }
 
-    /// Move the cut between node `index` and its key successor `index + 1`:
-    /// `bounds[index].upper = upper`, `bounds[index+1].lower = upper` (`shared`) or `upper + 1`.
+    /// Move the cut between node `index` and its ring successor `next = (index + 1) % n`:
+    /// `bounds[index].upper = upper`, `bounds[next].lower = upper` (`shared`) or the key after it.
     ///
-    /// Only internal edges can move: `bounds[0].lower` stays 0 and `bounds[n-1].upper` stays key_max.
+    /// Every edge can move, the ring edge `n-1 -> 0` included: the cut may cross key 0 / key_max, the
+    /// arc of one of the two nodes then wraps. `upper` must stay in the arc formed by the two
+    /// nodes, and each of them keeps at least one key.
     /// It does NOT move any data (the caller migrates the objects of the freed keys) and only marks
     /// the fingers stale: call `sync_ring()` once the round is done.
     pub fn set_cut(&mut self, index: usize, upper: u64, shared: bool) -> Result<(), String> {
         let num_nodes = self.bounds.len();
-        if index + 1 >= num_nodes {
+        if index >= num_nodes {
+            return Err(format!("no edge {index}: the ring has {num_nodes} nodes"));
+        }
+
+        let key_max = self.key_max();
+        if upper > key_max {
+            return Err(format!("cut {upper} is outside the ring [0, {key_max}]"));
+        }
+
+        let index_successor = (index + 1) % num_nodes;
+        let (current, successor) = (self.bounds[index], self.bounds[index_successor]);
+
+        // unrolled frame from `current.lower`: the two arcs are [0, end]
+        let starts = self.frame_starts(index, 2);
+        let end = starts[1] + successor.len(key_max) as i128 - 1;
+        let cut = KeyBound::ring_distance(current.lower, upper, key_max) as i128;
+        let lower_successor = cut + i128::from(!shared);
+
+        if cut > end {
             return Err(format!(
-                "edge {index} -> {} is the ring wrap-around: it has no key interval and cannot move",
-                (index + 1) % num_nodes
+                "cut {upper} is outside the arc [{}, {}] of nodes {index} and {index_successor}",
+                current.lower, successor.upper
             ));
         }
-        let lower_next = if shared {
-            upper
-        } else {
-            upper.checked_add(1).ok_or("upper + 1 overflows")?
-        };
-        let (current, next) = (self.bounds[index], self.bounds[index + 1]);
-        if upper < current.lower {
+        if lower_successor > end {
             return Err(format!(
-                "cut {upper} < lower bound {} of node {index}",
-                current.lower
-            ));
-        }
-        if lower_next > next.upper {
-            return Err(format!(
-                "cut {upper} leaves node {} empty (upper {})",
-                index + 1,
-                next.upper
+                "cut {upper} leaves node {index_successor} empty (upper {})",
+                successor.upper
             ));
         }
 
         self.bounds[index].upper = upper;
-        self.bounds[index + 1].lower = lower_next;
+        self.bounds[index_successor].lower = self.frame_key(current.lower, lower_successor);
+        self.refresh_origin();
         self.fingers_stale = true;
         Ok(())
     }
 
+    /// The bounds tile the ring exactly once: every arc lies in `[0, key_max]`, every edge (the
+    /// edge `n-1 -> 0` included) joins on a shared key or on the next key, and the arcs add up to
+    /// `2^m` keys (shared keys counted once). Hence at most one arc wraps. `origin` is up to date.
     pub(super) fn bounds_are_valid(&self) -> bool {
-        let num_nodes = self.bounds.len();
-        self.bounds[0].lower == 0
-            && self.bounds[num_nodes - 1].upper == Self::key_max_of(self.net.m)
-            && self.bounds.iter().all(|bound| bound.lower <= bound.upper)
-            && self.bounds.windows(2).all(|window| {
-                window[1].lower == window[0].upper
-                    || window[1].lower == window[0].upper.saturating_add(1)
-            })
+        let (num_nodes, key_max) = (self.bounds.len(), self.key_max());
+        let mut covered: u128 = 0;
+
+        for index in 0..num_nodes {
+            let (current, successor) = (self.bounds[index], self.bounds[(index + 1) % num_nodes]);
+            if current.lower > key_max || current.upper > key_max {
+                return false;
+            }
+
+            let after = if current.upper == key_max {
+                0
+            } else {
+                current.upper + 1
+            };
+
+            if successor.lower == current.upper {
+                covered += current.len(key_max) - 1;
+            } else if successor.lower == after {
+                covered += current.len(key_max);
+            } else {
+                return false;
+            }
+        }
+        covered == key_max as u128 + 1 && self.origin == Self::find_origin(&self.bounds)
     }
 
     /// The node and its neighbors, without duplicates. When the window covers the ring
@@ -205,13 +233,13 @@ impl DynSmart {
         (predecessors, successors)
     }
 
-    /// Neighbours in KEY order: `None` at both ends. The ring edge (n-1 -> 0) is only a routing
-    /// wrap-around, so a migration must never cross it.
-    pub fn key_pred(&self, index: usize) -> Option<usize> {
-        index.checked_sub(1)
+    /// Neighbors in ring (key) order. The edge `n-1 -> 0` is an ordinary edge whose cut can move.
+    pub fn key_pred(&self, index: usize) -> usize {
+        let num_nodes = self.bounds.len();
+        (index + num_nodes - 1) % num_nodes
     }
 
-    pub fn key_succ(&self, index: usize) -> Option<usize> {
-        (index + 1 < self.bounds.len()).then_some(index + 1)
+    pub fn key_succ(&self, index: usize) -> usize {
+        (index + 1) % self.bounds.len()
     }
 }
