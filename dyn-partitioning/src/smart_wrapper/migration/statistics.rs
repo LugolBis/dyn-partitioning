@@ -1,7 +1,5 @@
 //! Loads setter, log of the round, hotspot thresholds and report.
 
-use std::collections::BTreeSet;
-
 use super::{apply::Applied, core::MigrationReport};
 use crate::smart_wrapper::{
     core::DynSmart,
@@ -38,15 +36,13 @@ impl DynSmart {
         let Applied {
             migrations,
             relocated,
+            cuts,
         } = applied;
 
         let triggered = !migrations.is_empty();
         let objects_moved = migrations.iter().map(|migration| migration.cost).sum();
-        let cuts_moved = migrations
-            .iter()
-            .map(|migration| migration.from.min(migration.to))
-            .collect::<BTreeSet<_>>()
-            .len();
+        // by cut index: on a ring of 2 nodes both cuts join the same pair of nodes
+        let cuts_moved = cuts.len();
         let count = migrations.len();
 
         if triggered {
@@ -120,36 +116,49 @@ impl DynSmart {
         (mean * high_ratio).ceil() as u64
     }
 
-    /// `(Lhigh, mean, first, last)` of the key window of `index`.
+    /// `(Lhigh, mean, first, len)` of the ring window of `index` (`len` nodes from `first`).
     pub(super) fn window_l_high(
         loads: &[u64],
         index: usize,
         neighs: usize,
         high_ratio: f64,
     ) -> (u64, f64, usize, usize) {
-        let (first, last) = Self::key_window(index, loads.len(), neighs);
-        let mean = loads[first..=last].iter().sum::<u64>() as f64 / (last - first + 1) as f64;
-        ((mean * high_ratio).ceil() as u64, mean, first, last)
+        let num_nodes = loads.len();
+        let (first, len) = Self::key_window(index, num_nodes, neighs);
+        let total: u64 = (0..len).map(|step| loads[(first + step) % num_nodes]).sum();
+        let mean = total as f64 / len as f64;
+        ((mean * high_ratio).ceil() as u64, mean, first, len)
     }
 
     #[inline]
-    /// Window of a node in key order (no wrap-around: migrations never cross the ring edge).
+    /// Window of a node on the ring: `(first, len)`, the `neighs` predecessors, the node and its
+    /// `neighs` successors, across the edge `n-1 -> 0` if needed. When it would cover the ring
+    /// (`2 * neighs + 1 >= n`) it is the whole ring `(0, n)` (the caller picks where it starts).
     pub(super) fn key_window(index: usize, num_nodes: usize, neighs: usize) -> (usize, usize) {
-        (
-            index.saturating_sub(neighs),
-            index.saturating_add(neighs).min(num_nodes - 1),
-        )
+        if neighs.saturating_mul(2).saturating_add(1) >= num_nodes {
+            return (0, num_nodes);
+        }
+        ((index + num_nodes - neighs) % num_nodes, 2 * neighs + 1)
     }
 
-    /// Sorted keys of the objects stored by the nodes `first..=last`.
-    pub(super) fn sorted_keys(&self, first: usize, last: usize) -> Vec<u64> {
-        let mut keys = Vec::new();
-        for index in first..=last {
+    /// Sorted clockwise positions (unrolled frame from `bounds[first].lower`, see `frame_starts`)
+    /// of the objects stored by the `len` nodes from `first`: the key order of the window, even
+    /// when it crosses key 0.
+    pub(super) fn ring_positions(&self, first: usize, len: usize) -> Vec<i128> {
+        let num_nodes = self.bounds.len();
+        let starts = self.frame_starts(first, len);
+        let mut positions = Vec::new();
+        for (step, &start) in starts.iter().enumerate() {
+            let index = (first + step) % num_nodes;
             for bucket in self.net.nodes[index].storage.values() {
-                keys.extend(bucket.iter().map(|segment| segment.sfc_key));
+                positions.extend(
+                    bucket
+                        .iter()
+                        .map(|segment| self.frame_position(index, start, segment.sfc_key)),
+                );
             }
         }
-        keys.sort_unstable();
-        keys
+        positions.sort_unstable();
+        positions
     }
 }

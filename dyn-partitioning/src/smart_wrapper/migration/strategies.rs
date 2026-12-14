@@ -1,29 +1,34 @@
-//! The strategies. Each one only decides the new number of objects of the nodes.
+//! The strategies. Each one decides the flows of objects across the cuts of the ring (`apply`).
 
-use super::apply::Applied;
+use super::apply::{Applied, cheapest_circulation, flows_from_counts};
 use crate::smart_wrapper::{core::DynSmart, models::MigrationParams};
 
 impl DynSmart {
-    /// `SuccessorOnly` : forward sweep in key order with cascade. A hotspot keeps Lhigh objects and
-    /// gives the rest (its tail) to its key successor, which may become a hotspot and spill in turn.
-    /// The last node has no successor : it can stay over Lhigh.
-    pub(super) fn plan_successor_only(&self, loads: &[u64], params: &MigrationParams) -> Vec<u64> {
+    /// `SuccessorOnly` : sweep in ring order. A hotspot keeps Lhigh objects and gives the rest (its
+    /// tail) to its ring successor; the last node gives its tail to node 0 across the cut `n-1 -> 0`
+    /// (node 0 then owns keys on both sides of key 0). Returns the flows.
+    pub(super) fn plan_successor_only(&self, loads: &[u64], params: &MigrationParams) -> Vec<i128> {
+        let num_nodes = loads.len();
         let l_high = Self::global_l_high(loads, params.high_ratio);
         let mut counts = loads.to_vec();
+        let mut flows = vec![0i128; num_nodes];
 
-        for index in 0..counts.len() - 1 {
+        for index in 0..num_nodes {
             if self.is_hotspot(index, params.min_streak) {
-                let excess = counts[index] - l_high;
-                counts[index] = l_high;
-                counts[index + 1] += excess;
+                let excess = counts[index].saturating_sub(l_high);
+                counts[index] -= excess;
+                counts[(index + 1) % num_nodes] += excess;
+                flows[index] = excess as i128;
             }
         }
-        counts
+        flows
     }
 
     /// `Global`: equi-depth counts (T/N per node, remainder spread) as soon as one hotspot has to be
     /// treated, `None` otherwise. The ideal bounds follow from the key distribution of the objects.
-    pub(super) fn plan_global(&self, loads: &[u64], params: &MigrationParams) -> Option<Vec<u64>> {
+    /// On the ring the counts do not fix where the layout starts: the flows are the cheapest ones
+    /// (`cheapest_circulation`), so the cut `n-1 -> 0` moves like any other.
+    pub(super) fn plan_global(&self, loads: &[u64], params: &MigrationParams) -> Option<Vec<i128>> {
         let triggered = (0..loads.len()).any(|index| self.is_hotspot(index, params.min_streak));
 
         if !triggered {
@@ -32,46 +37,56 @@ impl DynSmart {
 
         let total: u128 = loads.iter().map(|&load| load as u128).sum();
         let num_nodes = self.net.nodes.len() as u128;
-        Some(
-            (0..num_nodes)
-                .map(|index| (total * (index + 1) / num_nodes - total * index / num_nodes) as u64)
-                .collect(),
-        )
+        let counts: Vec<u64> = (0..num_nodes)
+            .map(|index| (total * (index + 1) / num_nodes - total * index / num_nodes) as u64)
+            .collect();
+        Some(cheapest_circulation(&flows_from_counts(loads, &counts)))
     }
 
-    /// `Neighbors(k)`: for each hotspot (key order), run the SmartNode sweep of `SmartDirect::finalize`
-    /// on its window and apply the result at once, so that the next hotspot sees the new loads.
+    /// `Neighbors(k)`: for each hotspot (ring order), run the SmartNode sweep of
+    /// `SmartDirect::finalize` on its window (the `k` predecessors and `k` successors on the ring,
+    /// across the edge `n-1 -> 0` if needed) and apply the result at once, so that the next hotspot
+    /// sees the new loads. The outer cuts of the window do not move. A window that covers the
+    /// ring (`2k + 1 >= n`) starts at the origin (owner of key 0), like `SmartDirect` on the key line.
     pub(super) fn migrate_neighbors(
         &mut self,
         loads: &mut [u64],
         params: &MigrationParams,
         neighs: usize,
     ) -> Applied {
+        let num_nodes = loads.len();
         let mut applied = Applied::default();
 
-        for index in 0..loads.len() {
-            let (l_high, mean, first, last) =
+        for index in 0..num_nodes {
+            let (l_high, mean, first, len) =
                 Self::window_l_high(loads, index, neighs, params.high_ratio);
             if !self.is_hotspot(index, params.min_streak) {
                 continue;
             }
+            let first = if len == num_nodes { self.origin } else { first };
             let low = ((mean * params.low_ratio).floor() as u64).max(1);
 
-            let keys = self.sorted_keys(first, last);
-            let window_counts = smartnode_sweep(&keys, last - first + 1, low, l_high);
-            if window_counts[..] == loads[first..=last] {
+            let window: Vec<usize> = (0..len).map(|step| (first + step) % num_nodes).collect();
+            let old: Vec<u64> = window.iter().map(|&node| loads[node]).collect();
+            let positions = self.ring_positions(first, len);
+            let window_counts = smartnode_sweep(&positions, len, low, l_high);
+            if window_counts == old {
                 continue;
             }
 
-            let mut counts = loads.to_vec();
-            counts[first..=last].copy_from_slice(&window_counts);
-            applied.merge(self.apply_counts(loads, &counts));
+            // flows across the cuts inside the window; the outer ones stay still
+            let mut flows = vec![0i128; num_nodes];
+            let inner = flows_from_counts(&old, &window_counts);
+            for (step, flow) in inner.into_iter().enumerate().take(len - 1) {
+                flows[window[step]] = flow;
+            }
+            applied.merge(self.apply_flows(loads, &flows));
         }
         applied
     }
 
     /// `SuccessorPredecessor(percent_succ, percent_pred)` : every hotspot migrate part of its excess
-    /// (load - mean) to its key successor and another one to its key predecessor, in one step (no
+    /// (load - mean) to its ring successor and another one to its ring predecessor, in one step (no
     /// cascade: a neighbour that ends up over Lhigh is treated by the next rebalancing).
     pub(super) fn migrate_both(
         &mut self,
@@ -80,15 +95,15 @@ impl DynSmart {
         percent_pred: f64,
         params: &MigrationParams,
     ) -> Applied {
-        let counts = self.plan_both(loads, percent_succ, percent_pred, params);
-        self.apply_counts(loads, &counts)
+        let flows = self.plan_both(loads, percent_succ, percent_pred, params);
+        self.apply_flows(loads, &flows)
     }
 
-    /// Compute count for `SuccessorPredecessor` strategy as follow :
+    /// Flows of the `SuccessorPredecessor` strategy:
     ///  - Hotspot = over Lhigh (global mean) and breach streak long enough (like the other strategies),
     ///  - The shares are `(percent_succ, percent_pred)` of the excess, clamped to [0, 1] and scaled
-    ///    down if they sum to more than 1; the first node (no predecessor) gives everything to its
-    ///    successor, the last node (no successor) everything to its predecessor,
+    ///    down if they sum to more than 1. Every node has both neighbours on the ring (the edge
+    ///    `n-1 -> 0` is an ordinary edge), so no node is special-cased,
     ///  - The flow across a cut is `to_succ[i] - to_pred[i + 1]` : positive goes `i -> i + 1`,
     ///    negative goes `i + 1 -> i`. A node that is not a hotspot never migrate anything.
     pub(super) fn plan_both(
@@ -97,7 +112,7 @@ impl DynSmart {
         percent_succ: f64,
         percent_pred: f64,
         params: &MigrationParams,
-    ) -> Vec<u64> {
+    ) -> Vec<i128> {
         let num_nodes = loads.len();
 
         let fn_clean = |percent: f64| {
@@ -117,43 +132,29 @@ impl DynSmart {
                 continue;
             }
 
-            let l_imb = meta.l_imb.last().unwrap_or(&0f64);
-            let (succ, pred) = if index == 0 {
-                (1.0, 0.0)
-            } else if index == num_nodes - 1 {
-                (0.0, 1.0)
-            } else {
-                (percent_succ, percent_pred)
-            };
-
-            to_succ[index] = (l_imb * succ).floor() as u64;
-            to_pred[index] = (l_imb * pred).floor() as u64;
+            let l_imb = meta.l_imb.last().copied().unwrap_or(0.0).max(0.0);
+            to_succ[index] = (l_imb * percent_succ).floor() as u64;
+            to_pred[index] = (l_imb * percent_pred).floor() as u64;
         }
 
-        let mut delta = vec![0i128; num_nodes];
-        for cut in 0..num_nodes - 1 {
-            let flow = to_succ[cut] as i128 - to_pred[cut + 1] as i128;
-            delta[cut] -= flow;
-            delta[cut + 1] += flow;
-        }
-
-        loads
-            .iter()
-            .zip(&delta)
-            .map(|(&load, &shift)| {
-                u64::try_from(load as i128 + shift)
-                    .expect("a node never migrate more than its excess")
-            })
-            .collect()
+        let flows: Vec<i128> = (0..num_nodes)
+            .map(|cut| to_succ[cut] as i128 - to_pred[(cut + 1) % num_nodes] as i128)
+            .collect();
+        flows
     }
 }
 
 /// Port of the sweep of `SmartDirect::finalize`, counts only: given the sorted
-/// keys, the number of nodes and the band `[low, high]`, how many objects each node receives.
+/// keys (any type: only the runs of equal keys matter, the window passes frame positions), the number of nodes and the band `[low, high]`, how many objects each node receives.
 /// Same branches, including their limits: a node closes right after the first run that fits once
 /// `low` is reached, a run is cut at `high`, and what is left once all the nodes are used goes to the
 /// last node (it can exceed `high`, and the last nodes can stay under `low`).
-pub(super) fn smartnode_sweep(keys: &[u64], num_nodes: usize, low: u64, high: u64) -> Vec<u64> {
+pub(super) fn smartnode_sweep<K: Copy + Eq>(
+    keys: &[K],
+    num_nodes: usize,
+    low: u64,
+    high: u64,
+) -> Vec<u64> {
     let mut counts = vec![0u64; num_nodes];
     let (mut node, mut acc) = (0usize, 0u64);
 
