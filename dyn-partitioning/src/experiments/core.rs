@@ -304,29 +304,32 @@ fn export_csvs(run_dir: &Path, net: &DynSmart) {
         .ok();
     }
 
-    // node_bounds.csv: owned bound (tiles [0, key_max]) and the same bound clamped to the ingested keys
+    // node_bounds.csv: owned arc (tiles the ring [0, key_max]) and the same arc clamped to the
+    // ingested keys; `wrapped` (lower > upper) means [lower, key_max] ∪ [0, upper]
     let mut f = create_csv(run_dir, "node_bounds.csv");
     writeln!(
         f,
-        "pnode_idx,node_id,lower,upper,effective_lower,effective_upper"
+        "pnode_idx,node_id,lower,upper,effective_lower,effective_upper,wrapped"
     )
     .ok();
     for (i, bound) in net.bounds().iter().enumerate() {
         let eff = net.effective_bound(i);
         writeln!(
             f,
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{}",
             i,
             bound.upper,
             bound.lower,
             bound.upper,
             opt(eff.map(|b| b.lower)),
-            opt(eff.map(|b| b.upper))
+            opt(eff.map(|b| b.upper)),
+            bound.is_wrapped()
         )
         .ok();
     }
 
-    // migrations.csv: one line per moved cut and round (hop by hop)
+    // migrations.csv: one line per moved cut and round (hop by hop); key_lower > key_upper when the
+    // moved keys straddle key 0
     let mut f = create_csv(run_dir, "migrations.csv");
     writeln!(f, "round,from,to,cost,key_lower,key_upper").ok();
     for (round, migrations) in net.migration_log().iter().enumerate() {
