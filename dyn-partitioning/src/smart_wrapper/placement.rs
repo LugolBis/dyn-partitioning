@@ -12,11 +12,12 @@ use super::core::DynSmart;
 use super::models::{KeyBound, Migration, NodeMeta};
 
 /// Interval given to the query executor for a node that owns none of the ingested keys. It never
-/// meets a real key range (keys are < 2^m), so such a node is never visited.
+/// meets a real key range (keys are < 2^m), so such a node is never visited. Not wrapped.
 const EMPTY_RANGE: (u64, u64) = (u64::MAX, u64::MAX);
 
 impl DynSmart {
-    /// Closed key interval owned by each node (tiles the whole key space, shared keys possible).
+    /// Closed arc owned by each node (tiles the whole ring, shared keys possible). One of them may
+    /// wrap (`lower > upper`): it owns `[lower, key_max] ∪ [0, upper]`.
     pub fn bounds(&self) -> &[KeyBound] {
         &self.bounds
     }
@@ -26,12 +27,13 @@ impl DynSmart {
         self.observed
     }
 
-    /// Bound of `index` clamped to the keys actually ingested, `None` if it owns none of them.
-    /// It is what `SmartDirect` exposes as its ranges (first lower bound = smallest data key, last
-    /// upper bound = largest data key), hence what the node cover has to be computed on.
+    /// Bound of `index` clamped to the extent of the keys actually ingested (`KeyBound::clamp_to`),
+    /// `None` if it owns none of them. It is what `SmartDirect` exposes as its ranges (first lower
+    /// bound = smallest data key, last upper bound = largest data key), hence what the node cover
+    /// has to be computed on. A wrapped bound whose both sides hold ingested keys stays wrapped.
     pub fn effective_bound(&self, index: usize) -> Option<KeyBound> {
         self.observed
-            .and_then(|observed| self.bounds[index].intersect(&observed))
+            .and_then(|observed| self.bounds[index].clamp_to(&observed))
     }
 
     /// Migrations of every round (one slot per round once `rebalance` ran).
@@ -48,10 +50,12 @@ impl DynSmart {
         self.epoch
     }
 
-    /// `(start, end)` of the responsibility interval seen by the query executor.
-    fn responsible_range(&self, index: usize) -> (u64, u64) {
+    /// Return `(start, end, wrapped)` of the responsibility interval seen by the query executor.
+    fn responsible_range(&self, index: usize) -> (u64, u64, bool) {
         self.effective_bound(index)
-            .map_or(EMPTY_RANGE, |bound| (bound.lower, bound.upper))
+            .map_or((EMPTY_RANGE.0, EMPTY_RANGE.1, false), |bound| {
+                (bound.lower, bound.upper, bound.is_wrapped())
+            })
     }
 }
 
@@ -61,8 +65,7 @@ impl Placement for DynSmart {
     }
 
     fn node_responsible_interval(&self, idx: usize) -> (u64, u64, bool) {
-        let (start, end) = self.responsible_range(idx);
-        (start, end, false) // the tiling never wraps
+        self.responsible_range(idx)
     }
 
     fn insert(&mut self, _entry_node: usize, _seg: Segment) -> usize {
@@ -114,14 +117,14 @@ impl Placement for DynSmart {
     fn export_node_ranges(&self) -> Vec<NodeRangeRow> {
         (0..self.bounds.len())
             .map(|index| {
-                let (start, end) = self.responsible_range(index);
+                let (start, end, wrapped) = self.responsible_range(index);
                 let (count, min, max) = self.node_stats(index);
                 (
                     index,
                     self.net.nodes[index].node_id,
                     start,
                     end,
-                    false,
+                    wrapped,
                     count as usize,
                     min,
                     max,
@@ -139,7 +142,7 @@ impl Placement for DynSmart {
         (0..self.bounds.len())
             .map(|index| {
                 let id = self.net.nodes[index].node_id;
-                let (start, end) = self.responsible_range(index);
+                let (start, end, wrapped) = self.responsible_range(index);
                 let (count, min, max) = self.node_stats(index);
                 (
                     index,
@@ -148,7 +151,7 @@ impl Placement for DynSmart {
                     id,
                     start,
                     end,
-                    false,
+                    wrapped,
                     count as usize,
                     min,
                     max,
