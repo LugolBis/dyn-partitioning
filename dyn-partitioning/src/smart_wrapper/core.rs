@@ -10,10 +10,17 @@ pub struct DynSmart {
     pub(super) net: Network,
     /// The strategy used for SmartNode rebalancing
     pub(super) strategy: SmartStrategy,
-    /// Closed key interval owned by each node, indexed like `net.nodes`, moedelize the ownership.
-    /// The `bounds[i].upper` could be equal to `bounds[i+1].lower`, so the bounds are always : `[k_lower, k_upper]`.
+    /// Closed arc of the key ring owned by each node, indexed like `net.nodes`, modelize the ownership.
+    ///
+    /// The arcs tile the ring `[0, key_max]` in index order, the edge `n-1 -> 0` included:
+    /// `bounds[(i+1) % n].lower` is `bounds[i].upper` (shared key) or the key right after it.
+    /// At most one arc wraps (`lower > upper`, it owns `[lower, key_max] ∪ [0, upper]`).
     /// More over `sync_ring()` set `net.nodes[i].node_id = bounds[i].upper`.
     pub(super) bounds: Vec<KeyBound>,
+    /// Chord successor of key 0: the node where the ids start over (see `find_origin`). Its arc
+    /// contains key 0, and reading the ring from it the node ids (upper bounds) never decrease.
+    /// Kept in sync with `bounds` by `refresh_origin()`.
+    pub(super) origin: usize,
     /// Smallest / largest key ingested so far (`None` before the first segment).
     pub(super) observed: Option<KeyBound>,
     /// Migrations for each round
@@ -36,12 +43,14 @@ impl DynSmart {
             node.predecessor = Some(pred_idx);
         }
 
+        // Equal arcs; `i * ring / n` keeps the tiling exact when `n` does not divide the ring
         let ring = Self::key_max_of(m) as u128 + 1;
-        let step = ring / num_nodes as u128;
+        let fn_cut = |index: usize| (index as u128 * ring / num_nodes as u128) as u64;
         let bounds: Vec<KeyBound> = (0..num_nodes)
-            .map(|index| KeyBound {
-                lower: (index as u128 * step) as u64,
-                upper: ((index + 1) as u128 * step - 1) as u64,
+            .map(|index| {
+                let next = index as u128 + 1;
+                let upper = (next * ring / num_nodes as u128 - 1) as u64;
+                KeyBound::new(fn_cut(index), upper)
             })
             .collect();
 
@@ -49,6 +58,7 @@ impl DynSmart {
             net,
             strategy,
             bounds,
+            origin: 0,
             observed: None,
             migrations: Vec::new(),
             meta: vec![NodeMeta::default(); num_nodes],
@@ -64,6 +74,7 @@ impl DynSmart {
     /// Exact `(count, min_key, max_key)` of a node, the same triple as `SmartDirect::stats_of_bucket`
     /// (`Node::stats_range` returns BUCKET STARTS, so its max can be lower than the real max key).
     /// Buckets are aligned blocks of keys, so the extremes are in the first / last bucket only.
+    /// The extremes are numeric, a wrapped node holding keys 250 and 3 gives `(.., Some(3), Some(250))`.
     pub fn node_stats(&self, index: usize) -> (u64, Option<u64>, Option<u64>) {
         let storage = &self.net.nodes[index].storage;
         let min = storage
@@ -82,5 +93,121 @@ impl DynSmart {
 
     pub(super) fn key_max_of(m: usize) -> u64 {
         if m >= 64 { u64::MAX } else { (1u64 << m) - 1 }
+    }
+
+    /// Largest key of the ring (`2^m - 1`).
+    #[inline]
+    pub fn key_max(&self) -> u64 {
+        Self::key_max_of(self.net.m)
+    }
+
+    /// Number of keys of the ring (`2^m`, up to `2^64`).
+    #[inline]
+    pub(super) fn ring_size(&self) -> i128 {
+        self.key_max() as i128 + 1
+    }
+
+    /// The Chord successor of key 0: the node where the ids (upper bounds) start over, i.e. whose
+    /// predecessor has a larger id. Its arc contains key 0 (it is the only one that may wrap), and
+    /// read from it the ids never decrease. When all the ids are equal, the node that owns the rest
+    /// of the ring (wrapped, or starting at key 0).
+    pub(super) fn find_origin(bounds: &[KeyBound]) -> usize {
+        let num_nodes = bounds.len();
+        (0..num_nodes)
+            .find(|&index| bounds[(index + num_nodes - 1) % num_nodes].upper > bounds[index].upper)
+            .or_else(|| {
+                (0..num_nodes).find(|&index| bounds[index].is_wrapped() || bounds[index].lower == 0)
+            })
+            .unwrap_or(0)
+    }
+
+    /// /!\ Need to be called after any change of `bounds` (routing and ownership depend on it).
+    #[inline]
+    pub(super) fn refresh_origin(&mut self) {
+        self.origin = Self::find_origin(&self.bounds);
+    }
+
+    /// Number of positions of the linearised ring.
+    #[inline]
+    pub(super) fn linear_len(&self) -> usize {
+        self.bounds.len() + usize::from(self.bounds[self.origin].is_wrapped())
+    }
+
+    /// Return a linear `Keybound` and it's index on the ring from `pos`.
+    /// It return only the linear part of a wrapped `KeyBound`.
+    #[inline]
+    pub(super) fn linear_at(&self, pos: usize) -> (usize, KeyBound) {
+        let num_nodes = self.bounds.len();
+        let origin = self.bounds[self.origin];
+
+        if pos == 0 {
+            let piece = if origin.is_wrapped() {
+                KeyBound::new(0, origin.upper)
+            } else {
+                origin
+            };
+            (self.origin, piece)
+        } else if pos == num_nodes {
+            (self.origin, KeyBound::new(origin.lower, self.key_max()))
+        } else {
+            let index = (self.origin + pos) % num_nodes;
+            debug_assert!(
+                !self.bounds[index].is_wrapped(),
+                "node {index} wraps but is not the origin"
+            );
+            (index, self.bounds[index])
+        }
+    }
+
+    /// First linear position whose piece does not satisfy `pred` (`pred` true then false).
+    pub(super) fn linear_partition(&self, pred: impl Fn(&KeyBound) -> bool) -> usize {
+        let (mut low, mut high) = (0, self.linear_len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+
+            if pred(&self.linear_at(mid).1) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    /// Unrolled frame of `len` consecutive nodes from `first` (ring order): position 0 is
+    /// `bounds[first].lower` and positions grow clockwise without ever wrapping (`i128`, the frame can
+    /// hold `2^64 + 1` positions when the run closes the ring on a shared key).
+    /// Returns, for each node of the run, the position of its lower bound.
+    pub(super) fn frame_starts(&self, first: usize, len: usize) -> Vec<i128> {
+        let (num_nodes, key_max) = (self.bounds.len(), self.key_max());
+        let mut starts = Vec::with_capacity(len);
+        let mut start = 0i128;
+
+        for step in 0..len {
+            let index = (first + step) % num_nodes;
+
+            if step > 0 {
+                let prev = self.bounds[(index + num_nodes - 1) % num_nodes];
+                let shared = self.bounds[index].lower == prev.upper;
+                start += prev.len(key_max) as i128 - i128::from(shared);
+            }
+            starts.push(start);
+        }
+        starts
+    }
+
+    /// Position of `key`, stored by `index`, in a frame whose start of `index` is `start`.
+    #[inline]
+    pub(super) fn frame_position(&self, index: usize, start: i128, key: u64) -> i128 {
+        let offset = self.bounds[index]
+            .offset(key, self.key_max())
+            .unwrap_or_else(|| panic!("key {key} stored outside the bound of node {index}"));
+        start + offset as i128
+    }
+
+    /// Key of a frame position (the frame starts at key `frame_lower`).
+    #[inline]
+    pub(super) fn frame_key(&self, frame_lower: u64, position: i128) -> u64 {
+        (frame_lower as i128 + position).rem_euclid(self.ring_size()) as u64
     }
 }
