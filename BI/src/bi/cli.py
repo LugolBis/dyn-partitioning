@@ -35,11 +35,10 @@ from bi.summary import summary_text
 DEFAULT_CHUNKSIZE = 10_000
 
 
-def _parse_named_paths(items: Sequence[str]) -> dict[str, Path]:
+def _parse_named_paths(paths: Sequence[Path]) -> dict[str, Path]:
     out: dict[str, Path] = {}
 
-    for item in items:
-        path = Path(item)
+    for path in paths:
         strategy = str(path.parent.stem)
 
         out[strategy] = path
@@ -55,12 +54,11 @@ def _parse_args() -> Namespace:
     # Inputs :
     p.add_argument(
         "--res-dir",
-        dest="folders",
-        nargs="+",
+        dest="root_folder",
+        type=Path,
         metavar="folder",
         required=True,
-        help="Un dossier d'expérience par stratégie, ex. : "
-        "global_z3/run1/ succo_z2/run2/",
+        help="Un dossier contenant les dossiers d'expérience.",
     )
 
     # Outputs :
@@ -120,7 +118,21 @@ def main() -> None:
         }
     )
 
-    strategies_path = _parse_named_paths(args.folders)
+    root_folder: Path = args.root_folder
+    folders = []
+    for entry in os.listdir(root_folder):
+        entry_path = root_folder / entry
+
+        if entry_path.is_dir():
+            sub_entries = []
+            for sub_entry in os.listdir(entry_path):
+                if sub_entry.startswith("run_") and (entry_path / sub_entry).is_dir():
+                    sub_entries.append(sub_entry)
+            sub_entries.sort()
+
+            folders.append(entry_path / sub_entries[-1])
+
+    strategies_path = _parse_named_paths(folders)
 
     for strategy, folder in strategies_path.items():
         out_folder = args.out / strategy
