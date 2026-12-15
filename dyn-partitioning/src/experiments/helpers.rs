@@ -4,18 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use arrow::array::{
+    Scalar, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
+};
 use arrow::error::ArrowError;
-use arrow::{
-    array::Datum,
-    datatypes::{DataType, Field, TimeUnit},
-};
-use arrow::{
-    array::{
-        PrimitiveArray, Scalar, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray,
-    },
-    datatypes::ArrowTimestampType,
-};
+use arrow::{array::Datum, datatypes::TimeUnit};
 use chrono::{DateTime, Local, Utc};
 use rand::seq::SliceRandom;
 use std::sync::Arc;
@@ -59,9 +53,19 @@ pub(super) fn create_csv(run_dir: &Path, name: &str) -> BufWriter<File> {
     )
 }
 
-pub(super) fn make_run_dir(cfg: &Config) -> PathBuf {
-    let ts = Local::now().format("run_%Y%m%d_%H%M%S").to_string();
-    let dir = PathBuf::from(&cfg.output.result_dir).join(ts);
+/// Name shared by the output directories of one experiment: `run_<date>_<time>`.
+pub(super) fn run_stamp() -> String {
+    Local::now().format("run_%Y%m%d_%H%M%S").to_string()
+}
+
+/// Make `<result_dir>/<stamp>`, or `<result_dir>/<stamp>_<label>` when several configs run together (they
+/// start in the same second and must not share a directory).
+pub(super) fn make_run_dir(cfg: &Config, stamp: &str, label: Option<&str>) -> PathBuf {
+    let name = match label {
+        Some(label) => format!("{stamp}_{label}"),
+        None => stamp.to_string(),
+    };
+    let dir = PathBuf::from(&cfg.output.result_dir).join(name);
     create_dir_all(&dir).expect("create result dir");
     dir
 }
@@ -164,23 +168,31 @@ pub(super) fn u64_to_ts_datum(
     })
 }
 
-pub(super) fn sanity_probe(net: &dyn Placement, sample_keys: &[u64]) {
+pub(super) fn sanity_probe(net: &dyn Placement, sample_keys: &[u64], label: &str) {
     let mut rng = rand::rng();
     let mut samples = sample_keys.to_vec();
     samples.shuffle(&mut rng);
     samples.truncate(5);
-    println!("Sanity check with {} sampled keys...", samples.len());
 
+    let mut report = format!(
+        "[{label}] Sanity check with {} sampled keys...",
+        samples.len()
+    );
     let mut ok = 0usize;
     for &key in samples.iter() {
         let (hits, hops) = net.query_range(0, (key, key));
-        println!("  probe key {} -> hits={}, hops={}", key, hits.len(), hops);
+        report.push_str(&format!(
+            "\n[{label}]   probe key {} -> hits={}, hops={}",
+            key,
+            hits.len(),
+            hops
+        ));
         if !hits.is_empty() {
             ok += 1;
         }
     }
     println!(
-        "Sanity result: {}/{} keys retrievable.",
+        "{report}\n[{label}] Sanity result: {}/{} keys retrievable.",
         ok,
         samples.len().max(1)
     );
