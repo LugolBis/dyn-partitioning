@@ -11,6 +11,7 @@
 //! crosses two cuts is counted at both.
 
 mod apply;
+mod fragments;
 pub mod core;
 mod statistics;
 mod strategies;
