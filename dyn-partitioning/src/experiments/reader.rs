@@ -435,7 +435,7 @@ fn read_batch(batch: &RecordBatch, cols: &Cols, context: &mut Ctx<'_>) {
         *counter = counter.saturating_add(1);
 
         let key = encode_point(sfc_params, lat, lon, ts);
-        let payload = format!("{},{},{},{},{}", user_str, traj_str, lat, lon, dt_str);
+        let payload = format!("{}", dt_str);
         round.push(Segment {
             user: user_str,
             traj_id,
