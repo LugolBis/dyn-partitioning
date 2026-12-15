@@ -14,9 +14,9 @@ use chrono::{DateTime, Local, Utc};
 use rand::seq::SliceRandom;
 use std::sync::Arc;
 
-use smartnode::placement::Placement;
+use smartnode::{placement::Placement, sfc::build_sfc_params};
 
-use crate::config::Config;
+use crate::{config::Config, experiments::adapters::legacy_config};
 
 const DEFAULT_BATCH_ROWS: usize = 1_000_000;
 
@@ -93,6 +93,41 @@ pub(super) fn get_parquets_from(directory_path: PathBuf) -> Vec<PathBuf> {
             }
         })
         .collect::<Vec<PathBuf>>()
+}
+
+/// The configs of one experiment share the same segments (one read of the parquet, one set of rounds)
+/// and every `DynSmart` consumes them: all that decides the segments (`dataset`, the SFC parameters
+/// they give, `data`) and the rounds (`placement.rebalance_window`) must be the same. The rest (nodes,
+/// strategy, ratios, queries, output) is free. Returns the first config, the reference.
+///
+/// The SFC parameters are compared once derived (`build_sfc_params`), not as written: an algorithm that
+/// `smartnode` does not know (e.g. "z2") falls back to Z3 and gives the same keys as "z3".
+///
+/// # Panics
+/// If `cfgs` is empty or if a config reads something else than the first one.
+pub(super) fn check_cfg_consistency(cfgs: &[Config]) -> &Config {
+    let reference = cfgs.first().expect("Error : no config to run");
+    let fn_signature = |cfg: &Config| {
+        format!(
+            "dataset={:?} sfc_params={:?} data={:?} rebalance_window={}",
+            cfg.dataset,
+            build_sfc_params(&legacy_config(cfg)),
+            cfg.data,
+            cfg.placement.rebalance_window
+        )
+    };
+
+    let signature_expected = fn_signature(reference);
+    for (index, cfg) in cfgs.iter().enumerate().skip(1) {
+        let signature_found = fn_signature(cfg);
+        assert!(
+            signature_found == signature_expected,
+            "Error : the config #{index} does not read the same segments as the config #0, \
+             all the configs of one run must share `dataset`, the SFC parameters, `data` and \
+             `placement.rebalance_window`.\n  #0 : {signature_expected}\n  #{index} : {signature_found}"
+        );
+    }
+    reference
 }
 
 #[inline]
