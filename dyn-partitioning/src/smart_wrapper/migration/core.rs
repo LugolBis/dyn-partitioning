@@ -1,4 +1,4 @@
-use super::apply::Applied;
+use super::flows::Applied;
 use crate::smart_wrapper::{
     core::DynSmart,
     models::{MigrationParams, SmartStrategy},

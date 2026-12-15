@@ -3,8 +3,8 @@
 use rayon::prelude::*;
 
 use super::{
-    apply::{Applied, min_len},
     core::MigrationReport,
+    flows::{Applied, min_len},
 };
 use crate::smart_wrapper::{
     core::DynSmart,

@@ -1,6 +1,6 @@
 //! The strategies. Each one decides the flows of objects across the cuts of the ring (`apply`).
 
-use super::apply::{Applied, cheapest_circulation, flows_from_counts};
+use super::flows::{Applied, cheapest_circulation, flows_from_counts};
 use crate::smart_wrapper::{core::DynSmart, models::MigrationParams};
 
 impl DynSmart {
