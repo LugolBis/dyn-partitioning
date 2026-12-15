@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use rayon::prelude::*;
+
 use smartnode::node::Segment;
 
 use super::{
@@ -197,26 +199,31 @@ impl DynSmart {
         let num_nodes = self.net.nodes.len();
         let max_k = self.net.m.min(63);
         let origin = self.origin;
+        let bounds = &self.bounds;
         let ring_ids: Vec<u64> = (0..num_nodes)
-            .map(|step| self.bounds[(origin + step) % num_nodes].upper)
+            .map(|step| bounds[(origin + step) % num_nodes].upper)
             .collect();
         debug_assert!(ring_ids.windows(2).all(|w| w[0] <= w[1]), "{ring_ids:?}");
 
-        for index in 0..num_nodes {
-            let node_id = self.bounds[index].upper;
-            let mut table: Vec<usize> = (0..max_k)
-                .map(|k| {
-                    let target = node_id.wrapping_add(1u64 << k);
-                    let succ = ring_ids.partition_point(|&id| id < target);
-                    (origin + if succ >= num_nodes { 0 } else { succ }) % num_nodes
-                })
-                .collect();
+        self.net
+            .fingers
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(index, fingers)| {
+                let node_id = bounds[index].upper;
+                let mut table: Vec<usize> = (0..max_k)
+                    .map(|k| {
+                        let target = node_id.wrapping_add(1u64 << k);
+                        let succ = ring_ids.partition_point(|&id| id < target);
+                        (origin + if succ >= num_nodes { 0 } else { succ }) % num_nodes
+                    })
+                    .collect();
 
-            if let Some(f0) = table.first_mut() {
-                *f0 = (index + 1) % num_nodes;
-            }
-            self.net.fingers[index] = table;
-        }
+                if let Some(f0) = table.first_mut() {
+                    *f0 = (index + 1) % num_nodes;
+                }
+                *fingers = table;
+            });
     }
 }
 
