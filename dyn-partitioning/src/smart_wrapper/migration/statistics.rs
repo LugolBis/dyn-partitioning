@@ -1,6 +1,11 @@
 //! Loads setter, log of the round, hotspot thresholds and report.
 
-use super::{apply::Applied, core::MigrationReport};
+use rayon::prelude::*;
+
+use super::{
+    apply::{Applied, min_len},
+    core::MigrationReport,
+};
 use crate::smart_wrapper::{
     core::DynSmart,
     models::{Migration, MigrationParams},
@@ -87,13 +92,18 @@ impl DynSmart {
         params: &MigrationParams,
         neighs: Option<usize>,
     ) -> Vec<usize> {
+        let global = neighs
+            .is_none()
+            .then(|| Self::global_l_high(loads, params.high_ratio));
+
         (0..loads.len())
             .filter(|&index| {
-                let l_high = match neighs {
-                    None => Self::global_l_high(loads, params.high_ratio),
-                    Some(neighbors) => {
+                let l_high = match (global, neighs) {
+                    (Some(l_high), _) => l_high,
+                    (None, Some(neighbors)) => {
                         Self::window_l_high(loads, index, neighbors, params.high_ratio).0
                     }
+                    (None, None) => unreachable!("`global` is set when there is no window"),
                 };
                 loads[index] > l_high
             })
@@ -144,21 +154,35 @@ impl DynSmart {
     /// Sorted clockwise positions (unrolled frame from `bounds[first].lower`, see `frame_starts`)
     /// of the objects stored by the `len` nodes from `first`: the key order of the window, even
     /// when it crosses key 0.
-    pub(super) fn ring_positions(&self, first: usize, len: usize) -> Vec<i128> {
+    ///
+    /// The positions of a node never pass those of the next one (an arc starts where the previous one
+    /// ends, or on its last key), so each node is sorted on its own, in parallel, and the window is
+    /// their concatenation. `loads` only tells how big the job is (small windows stay on this thread).
+    pub(super) fn ring_positions(&self, loads: &[u64], first: usize, len: usize) -> Vec<i128> {
         let num_nodes = self.bounds.len();
         let starts = self.frame_starts(first, len);
-        let mut positions = Vec::new();
-        for (step, &start) in starts.iter().enumerate() {
-            let index = (first + step) % num_nodes;
-            for bucket in self.net.nodes[index].storage.values() {
-                positions.extend(
-                    bucket
-                        .iter()
-                        .map(|segment| self.frame_position(index, start, segment.sfc_key)),
-                );
-            }
+
+        let objects: u64 = (0..len).map(|step| loads[(first + step) % num_nodes]).sum();
+        let per_node: Vec<Vec<i128>> = (0..len)
+            .into_par_iter()
+            .with_min_len(min_len(objects as usize))
+            .map(|step| {
+                let index = (first + step) % num_nodes;
+                let mut positions: Vec<i128> = self.net.nodes[index]
+                    .storage
+                    .values()
+                    .flatten()
+                    .map(|segment| self.frame_position(index, starts[step], segment.sfc_key))
+                    .collect();
+                positions.par_sort_unstable();
+                positions
+            })
+            .collect();
+
+        let mut positions = Vec::with_capacity(per_node.iter().map(Vec::len).sum());
+        for node_positions in per_node {
+            positions.extend(node_positions);
         }
-        positions.sort_unstable();
         positions
     }
 }

@@ -68,7 +68,7 @@ impl DynSmart {
 
             let window: Vec<usize> = (0..len).map(|step| (first + step) % num_nodes).collect();
             let old: Vec<u64> = window.iter().map(|&node| loads[node]).collect();
-            let positions = self.ring_positions(first, len);
+            let positions = self.ring_positions(loads, first, len);
             let window_counts = smartnode_sweep(&positions, len, low, l_high);
             if window_counts == old {
                 continue;
