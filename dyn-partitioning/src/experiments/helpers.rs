@@ -58,6 +58,26 @@ pub(super) fn run_stamp() -> String {
     Local::now().format("run_%Y%m%d_%H%M%S").to_string()
 }
 
+/// Return a safe file name as `<index>_<strategy>_<algorithm>`.
+pub(super) fn run_label(index: usize, cfg: &Config) -> String {
+    let raw = format!(
+        "{index:02}_{:?}_{}",
+        cfg.placement.strategy, cfg.sfc.algorithm
+    );
+    let mut label = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '.' {
+            c
+        } else {
+            '_'
+        };
+        if c != '_' || !label.ends_with('_') {
+            label.push(c);
+        }
+    }
+    label.trim_end_matches('_').to_string()
+}
+
 /// Make `<result_dir>/<stamp>`, or `<result_dir>/<stamp>_<label>` when several configs run together (they
 /// start in the same second and must not share a directory).
 pub(super) fn make_run_dir(cfg: &Config, stamp: &str, label: Option<&str>) -> PathBuf {
