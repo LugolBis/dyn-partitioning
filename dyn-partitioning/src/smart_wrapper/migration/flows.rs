@@ -1,13 +1,9 @@
 use std::collections::BTreeSet;
-use std::ops::Range;
 
 use rayon::prelude::*;
 
 use super::fragments::{Seq, Storage};
-use crate::smart_wrapper::{
-    core::DynSmart,
-    models::{KeyBound, Migration},
-};
+use crate::smart_wrapper::models::{KeyBound, Migration};
 
 /// Minimum number of nodes (or ranks) handed to one rayon task. A rebalancing (`Neighbors`) rebuilds
 /// hundreds of small windows per round: forking a handful of nodes over the cores costs more than
