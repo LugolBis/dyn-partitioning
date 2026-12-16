@@ -5,9 +5,9 @@ use rayon::prelude::*;
 use super::fragments::{Seq, Storage};
 use crate::smart_wrapper::models::{KeyBound, Migration};
 
-/// Minimum number of nodes (or ranks) handed to one rayon task. A rebalancing (`Neighbors`) rebuilds
-/// hundreds of small windows per round: forking a handful of nodes over the cores costs more than
-/// the work itself, so only long runs are split.
+/// Minimum number of nodes (or ranks) handed to one rayon task. A rebalancing can rebuild many small
+/// regions: forking a handful of nodes over the cores costs more than the work itself, so only long
+/// runs are split.
 pub(super) const NODES_PER_TASK: usize = 64;
 
 /// Below this number of objects a rebuild stays on the calling thread: the gain is lost in the

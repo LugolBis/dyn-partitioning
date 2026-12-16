@@ -44,7 +44,8 @@ pub enum SmartStrategy {
     SuccessorPredecessor(f64, f64),
     /// Compute the Global statistics to target the ideal node position / key bounds.
     Global,
-    /// Compute the statistics against the X neighbors who are successors/predecessors.
+    /// `SuccessorOnly`, but the [Llow, Lhigh] of each node come from the mean of the node and its X
+    /// predecessors / successors instead of the global one.
     Neighbors(usize),
 }
 
@@ -62,7 +63,7 @@ pub struct RangeHits<'a> {
 /// Parameters of one rebalancing.
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationParams {
-    /// lower ratio of the SmartNode band (only used by `Neighbors`, like `SmartDirect::finalize`).
+    /// lower ratio of the SmartNode band (used by `SuccessorOnly` and `Neighbors`).
     pub low_ratio: f64,
     /// Lhigh = ceil(mean · θhigh).
     pub high_ratio: f64,

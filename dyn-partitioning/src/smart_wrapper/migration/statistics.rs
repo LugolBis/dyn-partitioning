@@ -1,11 +1,6 @@
 //! Loads setter, log of the round, hotspot thresholds and report.
 
-use rayon::prelude::*;
-
-use super::{
-    core::MigrationReport,
-    flows::{Applied, min_len},
-};
+use super::{core::MigrationReport, flows::Applied};
 use crate::smart_wrapper::{
     core::DynSmart,
     models::{Migration, MigrationParams},
@@ -149,40 +144,5 @@ impl DynSmart {
             return (0, num_nodes);
         }
         ((index + num_nodes - neighs) % num_nodes, 2 * neighs + 1)
-    }
-
-    /// Sorted clockwise positions (unrolled frame from `bounds[first].lower`, see `frame_starts`)
-    /// of the objects stored by the `len` nodes from `first`: the key order of the window, even
-    /// when it crosses key 0.
-    ///
-    /// The positions of a node never pass those of the next one (an arc starts where the previous one
-    /// ends, or on its last key), so each node is sorted on its own, in parallel, and the window is
-    /// their concatenation. `loads` only tells how big the job is (small windows stay on this thread).
-    pub(super) fn ring_positions(&self, loads: &[u64], first: usize, len: usize) -> Vec<i128> {
-        let num_nodes = self.bounds.len();
-        let starts = self.frame_starts(first, len);
-
-        let objects: u64 = (0..len).map(|step| loads[(first + step) % num_nodes]).sum();
-        let per_node: Vec<Vec<i128>> = (0..len)
-            .into_par_iter()
-            .with_min_len(min_len(objects as usize))
-            .map(|step| {
-                let index = (first + step) % num_nodes;
-                let mut positions: Vec<i128> = self.net.nodes[index]
-                    .storage
-                    .values()
-                    .flatten()
-                    .map(|segment| self.frame_position(index, starts[step], segment.sfc_key))
-                    .collect();
-                positions.par_sort_unstable();
-                positions
-            })
-            .collect();
-
-        let mut positions = Vec::with_capacity(per_node.iter().map(Vec::len).sum());
-        for node_positions in per_node {
-            positions.extend(node_positions);
-        }
-        positions
     }
 }

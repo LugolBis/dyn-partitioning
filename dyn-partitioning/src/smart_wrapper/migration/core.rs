@@ -14,9 +14,7 @@ pub struct MigrationReport {
     pub cuts_moved: usize,
     /// Sum of `Migration::cost`, hop by hop: an object that crosses several cuts is counted at each.
     pub objects_moved: u64,
-    /// Objects that changed node, counted once per rebuild of a region (<= `objects_moved`): for
-    /// `SuccessorOnly` and `Global` these are distinct objects; for `Neighbors` an object moved by two
-    /// successive windows counts twice.
+    /// Distinct objects that changed node (<= `objects_moved`).
     pub objects_relocated: u64,
     pub loads_before: Vec<u64>,
     pub loads_after: Vec<u64>,
@@ -29,8 +27,8 @@ impl DynSmart {
     /// stored by the nodes, the Chord ring (ids = upper bounds, fingers) and the last round of `meta`
     /// (the loads). The migrations are appended to the slot of the current round (`self.migrations`).
     ///
-    /// Every cut can move, the cut `n-1 -> 0` included (except with `SuccessorOnly`): a node may end
-    /// up owning keys on both sides of key 0 (wrapped bound).
+    /// Every cut can move, the cut `n-1 -> 0` included (except with `SuccessorOnly` and `Neighbors`): a
+    /// node may end up owning keys on both sides of key 0 (wrapped bound).
     ///  - `SuccessorOnly`: as soon as one hotspot exists, the layout of `SmartDirect::finalize` on all
     ///    the stored objects (global mean T/N, band `[Llow, Lhigh]`): the nodes are filled in key
     ///    order from node 0, so nothing goes round the ring and the last node keeps what is left.
@@ -38,9 +36,9 @@ impl DynSmart {
     ///    equi-depth bounds (T/N objects per node, remainder spread), placed on the ring so that the
     ///    fewest objects move. Needs the key distribution of all the nodes (global statistics):
     ///    O(T log T), all the objects go through one `Vec`.
-    ///  - `Neighbors(k)`: SmartNode as implemented by `SmartDirect::finalize`, applied to the window of
-    ///    the `k` ring-predecessors and `k` ring-successors of each hotspot, with the mean (hence
-    ///    Llow / Lhigh) of that window and its outer bounds unchanged.
+    ///  - `Neighbors(k)`: the same sweep as `SuccessorOnly`, but the mean (hence Llow / Lhigh) of each
+    ///    node is the one of its window (its `k` ring-predecessors, itself and its `k` ring-successors)
+    ///    and the band is placed around the cumulated means (see `plan_neighbors`).
     ///  - `SuccessorPredecessor`: each hotspot gives shares of its excess to both ring neighbors.
     pub fn rebalance(&mut self, params: MigrationParams) -> MigrationReport {
         self.align_migration_slots();
@@ -64,10 +62,12 @@ impl DynSmart {
                 Some(flows) => (self.apply_flows(&mut loads, &flows), None),
                 None => (Applied::default(), None),
             },
-            SmartStrategy::Neighbors(neighs) => (
-                self.migrate_neighbors(&mut loads, &params, neighs),
-                Some(neighs),
-            ),
+            SmartStrategy::Neighbors(neighs) => {
+                match self.plan_neighbors(&loads, &params, neighs) {
+                    Some(flows) => (self.apply_flows(&mut loads, &flows), Some(neighs)),
+                    None => (Applied::default(), Some(neighs)),
+                }
+            }
             SmartStrategy::SuccessorPredecessor(percent_succ, percent_pred) => (
                 self.migrate_both(&mut loads, percent_succ, percent_pred, &params),
                 None,
@@ -434,19 +434,25 @@ mod tests {
     }
 
     #[test]
-    fn neighbors_only_touches_the_window_of_the_hotspot() {
+    fn neighbors_spreads_a_hotspot_towards_its_local_means() {
         let mut d = front_hotspot(SmartStrategy::Neighbors(1));
         let report = d.rebalance(MigrationParams::default());
         assert!(report.triggered);
         assert_consistent(&d);
         assert_routing_is_right(&d);
-        // adjacent nodes only, and node 0's load went down
+        // adjacent nodes only, one move per cut
         assert!(
             d.migrations[0]
                 .iter()
                 .all(|m| ring_adjacent(8, m.from, m.to))
         );
-        assert!(d.get_loads()[0] < 300);
+        assert_eq!(report.migrations, report.cuts_moved);
+        // the windows of the nodes 7, 0 and 1 hold the hotspot: their mean is 113, the others' is 20
+        let loads = d.get_loads();
+        assert!(
+            loads[0] >= 112 && loads[0] <= 119 && loads[1] >= 112 && loads[1] <= 119,
+            "{loads:?}"
+        );
         assert_eq!(d.get_loads().iter().sum::<u64>(), 440);
     }
 
@@ -575,17 +581,14 @@ mod tests {
                     "case {case} round {round} {strategy:?}"
                 );
                 assert_eq!(report.loads_after, d.get_loads());
-                if let SmartStrategy::Neighbors(_) = strategy {
-                    assert!(
-                        report.objects_relocated >= changed,
-                        "case {case} round {round} {strategy:?}"
-                    );
-                } else {
-                    assert_eq!(
-                        report.objects_relocated, changed,
-                        "case {case} round {round} {strategy:?}"
-                    );
-                }
+                assert_eq!(
+                    report.objects_relocated, changed,
+                    "case {case} round {round} {strategy:?}"
+                );
+                assert_eq!(
+                    report.migrations, report.cuts_moved,
+                    "case {case} round {round} {strategy:?}"
+                );
                 assert!(report.objects_relocated <= report.objects_moved);
                 for meta in &d.meta {
                     assert_eq!(meta.objects_count.len(), round + 1);
