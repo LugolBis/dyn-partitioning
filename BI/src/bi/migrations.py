@@ -192,7 +192,7 @@ def plot_migration_cost_per_round(
     return _plot_per_round(
         strategies,
         "cost",
-        "Coût des migrations par round",
+        "Nombre d'objets migrés par round",
         title,
         window,
         log_y,
