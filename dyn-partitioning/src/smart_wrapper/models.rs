@@ -35,7 +35,8 @@ pub struct NodeMeta {
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub enum SmartStrategy {
-    /// Original SmartNode impl : we only migrate the data to the successor.\
+    /// Original SmartNode impl (`SmartDirect::finalize`) : the nodes are filled in key order, what a
+    /// node cannot hold goes to its successor (and a node under Llow takes from it).\
     /// We suppose here that we have access to the Global statistics of data distribution
     SuccessorOnly,
     /// Migrate the data of hotspots on both Successor/Predecessor based on the percent took in input.\

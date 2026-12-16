@@ -29,10 +29,11 @@ impl DynSmart {
     /// stored by the nodes, the Chord ring (ids = upper bounds, fingers) and the last round of `meta`
     /// (the loads). The migrations are appended to the slot of the current round (`self.migrations`).
     ///
-    /// Every cut can move, the cut `n-1 -> 0` included: a node may end up owning keys on both sides
-    /// of key 0 (wrapped bound).
-    ///  - `SuccessorOnly`: each hotspot keeps Lhigh objects and gives its tail (the highest keys, in
-    ///    ring order) to its ring successor; the last node gives its tail to node 0. Global mean T/N.
+    /// Every cut can move, the cut `n-1 -> 0` included (except with `SuccessorOnly`): a node may end
+    /// up owning keys on both sides of key 0 (wrapped bound).
+    ///  - `SuccessorOnly`: as soon as one hotspot exists, the layout of `SmartDirect::finalize` on all
+    ///    the stored objects (global mean T/N, band `[Llow, Lhigh]`): the nodes are filled in key
+    ///    order from node 0, so nothing goes round the ring and the last node keeps what is left.
     ///  - `Global`: as soon as one hotspot exists, the objects are redistributed with the ideal
     ///    equi-depth bounds (T/N objects per node, remainder spread), placed on the ring so that the
     ///    fewest objects move. Needs the key distribution of all the nodes (global statistics):
@@ -55,10 +56,10 @@ impl DynSmart {
         let mut loads = loads_before.clone();
         let strategy = self.strategy;
         let (applied, neighs) = match strategy {
-            SmartStrategy::SuccessorOnly => {
-                let flows = self.plan_successor_only(&loads, &params);
-                (self.apply_flows(&mut loads, &flows), None)
-            }
+            SmartStrategy::SuccessorOnly => match self.plan_successor_only(&loads, &params) {
+                Some(flows) => (self.apply_flows(&mut loads, &flows), None),
+                None => (Applied::default(), None),
+            },
             SmartStrategy::Global => match self.plan_global(&loads, &params) {
                 Some(flows) => (self.apply_flows(&mut loads, &flows), None),
                 None => (Applied::default(), None),
@@ -204,27 +205,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn successor_only_spills_the_tail_forward_and_cascades() {
+    fn successor_only_fills_the_nodes_in_key_order() {
         let mut d = front_hotspot(SmartStrategy::SuccessorOnly);
         let before = owners(&d);
 
         let report = d.rebalance(MigrationParams::default());
         assert!(report.triggered);
-        assert_eq!(d.get_loads(), vec![58, 58, 58, 58, 58, 58, 58, 34]);
+        // as `SmartDirect`: Llow = 54, Lhigh = 58, a node closes on a run of equal keys
+        assert_eq!(d.get_loads(), vec![58, 58, 58, 58, 58, 55, 56, 39]);
         assert!(report.unresolved.is_empty());
         assert_eq!(report.loads_before[0], 300);
 
-        // 7 adjacent migrations, hop by hop: 242, 204, 166, 128, 90, 52, 14
+        // 7 adjacent migrations, hop by hop, all towards the successor
         assert_eq!(d.migrations.len(), 1);
         let costs: Vec<u64> = d.migrations[0].iter().map(|m| m.cost).collect();
-        assert_eq!(costs, vec![242, 204, 166, 128, 90, 52, 14]);
+        assert_eq!(costs, vec![242, 204, 166, 128, 90, 55, 19]);
         assert!(
             d.migrations[0]
                 .iter()
                 .enumerate()
                 .all(|(i, m)| m.from == i && m.to == i + 1)
         );
-        assert_eq!(report.objects_moved, 896);
+        assert_eq!(report.objects_moved, 904);
         assert_eq!(report.cuts_moved, 7);
         assert_eq!(d.epoch, 1);
 
@@ -256,12 +258,11 @@ mod tests {
 
     #[test]
     fn single_hop_migration_counts_exactly_the_objects_that_changed_owner() {
-        // T = 106, Lhigh = 28: only node 0 is over it, and its successor has room: no transit
-        let mut rng = Lcg(9);
-        let mut id = 0;
+        // T = 108, Llow = 26, Lhigh = 29, one object per key: every node ends with 27, so only the
+        // cut 0 -> 1 moves and nothing is in transit
         let mut d = DynSmart::new(4, 8, 2, SmartStrategy::SuccessorOnly);
-        let groups = [(0, 63, 40), (64, 127, 10), (128, 191, 28), (192, 255, 28)];
-        d.ingest(1.05, batch(&mut rng, &groups, &mut id));
+        let keys = (0..40u64).chain(64..78).chain(128..155).chain(192..219);
+        d.ingest(1.05, keys.zip(0..).map(|(key, id)| seg(key, id)).collect());
         let before = owners(&d);
 
         let report = d.rebalance(MigrationParams::default());
@@ -270,6 +271,8 @@ mod tests {
             .iter()
             .filter(|(id, node)| after[id] != **node)
             .count() as u64;
+        assert_eq!(d.get_loads(), vec![27; 4]);
+        assert_eq!(changed, 13);
         assert_eq!(report.objects_moved, changed);
         assert_eq!(report.objects_relocated, changed);
         assert_eq!(report.migrations, 1);
@@ -277,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_node_spills_over_the_wrap_cut() {
+    fn successor_only_never_moves_the_wrap_cut() {
         let mut rng = Lcg(2);
         let mut id = 0;
         let mut d = DynSmart::new(8, 8, 2, SmartStrategy::SuccessorOnly);
@@ -285,58 +288,27 @@ mod tests {
             1.05,
             batch(&mut rng, &[(0, 223, 70), (224, 255, 300)], &mut id),
         );
-        let before = owners(&d);
         let report = d.rebalance(MigrationParams::default());
         assert!(report.triggered);
-        assert_eq!(d.epoch, 1);
 
-        // node 7 keeps Lhigh = 49 objects and gives its tail (keys up to 255) to node 0
-        let l_high = DynSmart::global_l_high(&report.loads_before, 1.05);
-        assert_eq!(d.get_loads()[7], l_high);
-        assert_eq!(d.migrations[0].len(), 1);
-        let migration = &d.migrations[0][0];
-        assert_eq!((migration.from, migration.to), (7, 0));
-        assert_eq!(migration.cost, 300 - l_high);
-        assert!(migration.bound.lower >= 224 && migration.bound.upper <= 255);
-
-        // node 0 now owns [x, 255] ∪ [0, 31]: it wraps and is the origin
-        let node0 = d.bounds[0];
-        assert!(node0.is_wrapped(), "{:?}", d.bounds);
-        assert_eq!(node0.upper, 31);
-        let cut = d.bounds[7].upper;
+        // the hotspot is at the end of the key ring: like `SmartDirect`, nothing goes on to node 0,
+        // the nodes before it (under Llow) take its objects
+        assert!(d.migrations[0].iter().any(|m| (m.from, m.to) == (7, 6)));
+        assert!(d.migrations[0].iter().all(|m| m.from.abs_diff(m.to) == 1));
+        assert_eq!(d.origin, 0);
         assert!(
-            node0.lower == cut || node0.lower == cut + 1,
+            d.bounds.iter().all(|bound| !bound.is_wrapped()),
             "{:?}",
             d.bounds
-        ); // shared or next key
-        assert!(node0.contains(255) && node0.contains(0) && !node0.contains(100));
-        assert!(d.bounds[7].upper < 255);
-        assert_eq!(d.origin, 0);
-        assert_eq!(report.unresolved, vec![0], "node 0 received the whole tail");
-        assert_eq!(report.objects_relocated, report.objects_moved);
-        let after = owners(&d);
-        let changed = before
-            .iter()
-            .filter(|(id, node)| after[id] != **node)
-            .count();
-        assert_eq!(changed as u64, report.objects_moved);
+        );
+        assert_eq!((d.bounds[0].lower, d.bounds[7].upper), (0, 255));
         assert_consistent(&d);
         assert_routing_is_right(&d);
 
-        // keys of the tail go to node 0 from now on, and the queries find them there
+        // the next keys are routed with the new bounds
         d.ingest(1.05, vec![seg(255, 10_000), seg(0, 10_001)]);
         assert_consistent(&d);
-        let hits = d.query_range_with_nodes(3, (250, 255));
-        assert_eq!(hits.nodes, vec![0]);
-        assert!(
-            hits.segments
-                .iter()
-                .any(|(node, s)| *node == 0 && s.segment_id == 10_000)
-        );
-        let hits = d.query_range_with_nodes(3, (255, 0)); // wrapped range
-        assert_eq!(hits.nodes, vec![0]);
-        let ids: Vec<u32> = hits.segments.iter().map(|(_, s)| s.segment_id).collect();
-        assert!(ids.contains(&10_000) && ids.contains(&10_001));
+        assert_eq!(d.query_range_with_nodes(3, (255, 255)).nodes, vec![7]);
     }
 
     #[test]
