@@ -1,27 +1,117 @@
 //! The strategies. Each one decides the flows of objects across the cuts of the ring (`apply`).
 
+use std::iter::Peekable;
+
+use smartnode::node::Segment;
+
 use super::flows::{Applied, cheapest_circulation, flows_from_counts};
 use crate::smart_wrapper::{core::DynSmart, models::MigrationParams};
 
-impl DynSmart {
-    /// `SuccessorOnly` : sweep in ring order. A hotspot keeps Lhigh objects and gives the rest (its
-    /// tail) to its ring successor; the last node gives its tail to node 0 across the cut `n-1 -> 0`
-    /// (node 0 then owns keys on both sides of key 0). Returns the flows.
-    pub(super) fn plan_successor_only(&self, loads: &[u64], params: &MigrationParams) -> Vec<i128> {
-        let num_nodes = loads.len();
-        let l_high = Self::global_l_high(loads, params.high_ratio);
-        let mut counts = loads.to_vec();
-        let mut flows = vec![0i128; num_nodes];
+/// The runs of equal keys of objects stored by buckets, for ranks asked in increasing order: one
+/// pass over the buckets, only the ones that hold an asked rank are sorted.
+struct RunCursor<'a, I: Iterator<Item = &'a Vec<Segment>>> {
+    buckets: Peekable<I>,
+    bucket: &'a [Segment],
+    /// Rank of the first object of `bucket`.
+    base: usize,
+    /// Sorted keys of `bucket`, empty until needed.
+    keys: Vec<u64>,
+    /// End of the last run found.
+    end: usize,
+}
 
-        for index in 0..num_nodes {
-            if self.is_hotspot(index, params.min_streak) {
-                let excess = counts[index].saturating_sub(l_high);
-                counts[index] -= excess;
-                counts[(index + 1) % num_nodes] += excess;
-                flows[index] = excess as i128;
-            }
+impl<'a, I: Iterator<Item = &'a Vec<Segment>>> RunCursor<'a, I> {
+    /// `buckets` in key order (a block of keys cut across two nodes comes twice, in a row).
+    fn new(buckets: I) -> Self {
+        Self {
+            buckets: buckets.peekable(),
+            bucket: &[],
+            base: 0,
+            keys: Vec::new(),
+            end: 0,
         }
-        flows
+    }
+
+    /// Number of objects whose key is `<=` the one of the object of rank `rank`.
+    /// `rank` must be below the number of objects and never decrease from one call to the next.
+    fn run_end(&mut self, rank: usize) -> usize {
+        if rank < self.end {
+            // Same run as the last one
+            return self.end;
+        }
+
+        while rank >= self.base + self.bucket.len() {
+            self.step();
+        }
+        self.sort_keys();
+        let key = self.keys[rank - self.base];
+
+        loop {
+            let within = self.keys.partition_point(|&other| other <= key);
+            // the run goes on if the rest of the block, on the next node, holds `key` too
+            let goes_on = within == self.keys.len()
+                && self
+                    .buckets
+                    .peek()
+                    .is_some_and(|next| next.iter().any(|object| object.sfc_key == key));
+            if !goes_on {
+                self.end = self.base + within;
+                return self.end;
+            }
+            self.step();
+            self.sort_keys();
+        }
+    }
+
+    fn step(&mut self) {
+        self.base += self.bucket.len();
+        self.bucket = self
+            .buckets
+            .next()
+            .expect("rank outside the stored objects");
+        self.keys.clear();
+    }
+
+    fn sort_keys(&mut self) {
+        if self.keys.is_empty() {
+            self.keys
+                .extend(self.bucket.iter().map(|object| object.sfc_key));
+            self.keys.sort_unstable();
+        }
+    }
+}
+
+impl DynSmart {
+    /// `SuccessorOnly`: SmartNode as `SmartDirect::finalize` does it, on the objects stored now. As
+    /// soon as one hotspot has to be treated, the nodes are filled again in key order with the band
+    /// `[Llow, Lhigh]` of the global mean (see `smartnode_counts`): what a node cannot hold goes to
+    /// its successor, a node that does not reach Llow takes from it, and the last node keeps what is
+    /// left (nothing goes round the ring to node 0). Returns the flows, `None` without a hotspot.
+    pub(super) fn plan_successor_only(
+        &self,
+        loads: &[u64],
+        params: &MigrationParams,
+    ) -> Option<Vec<i128>> {
+        if !(0..loads.len()).any(|index| self.is_hotspot(index, params.min_streak)) {
+            return None;
+        }
+        // The cut n-1 -> 0 never moves here, so node order is key order
+        assert!(
+            self.origin == 0 && !self.bounds[0].is_wrapped(),
+            "SuccessorOnly needs the cut n-1 -> 0 at the end of the key ring"
+        );
+
+        let total: u64 = loads.iter().sum();
+        let mean = total as f64 / loads.len() as f64;
+        let low = ((mean * params.low_ratio).floor() as u64).max(1);
+        let high = Self::global_l_high(loads, params.high_ratio);
+
+        // The keys are read where they are stored, bucket by bucket: nothing is gathered
+        let mut runs = RunCursor::new(self.net.nodes.iter().flat_map(|node| node.storage.values()));
+        let counts = smartnode_counts(total as usize, loads.len(), low, high, |rank| {
+            runs.run_end(rank)
+        });
+        Some(flows_from_counts(loads, &counts))
     }
 
     /// `Global`: equi-depth counts (T/N per node, remainder spread) as soon as one hotspot has to be
@@ -144,70 +234,72 @@ impl DynSmart {
     }
 }
 
-/// Port of the sweep of `SmartDirect::finalize`, counts only: given the sorted
-/// keys (any type: only the runs of equal keys matter, the window passes frame positions), the number of nodes and the band `[low, high]`, how many objects each node receives.
-/// Same branches, including their limits: a node closes right after the first run that fits once
-/// `low` is reached, a run is cut at `high`, and what is left once all the nodes are used goes to the
-/// last node (it can exceed `high`, and the last nodes can stay under `low`).
-pub(super) fn smartnode_sweep<K: Copy + Eq>(
-    keys: &[K],
+/// Port of the sweep of `SmartDirect::finalize`, counts only: `total` objects sorted by key are dealt
+/// to `num_nodes` nodes with the band `[low, high]` (`low >= 1`). A node closes right after the first
+/// run of equal keys that fits once `low` is reached, a run is cut at `high`, and what is left once
+/// all the nodes are used goes to the last node (it can exceed `high`, and the last nodes can stay
+/// under `low`).
+///
+/// The keys are only seen through `run_end(rank)`, the number of objects whose key is `<=` the one
+/// of rank `rank`: the runs that leave a node under `low` are jumped over, so it is called at most
+/// twice per node, with ranks that never decrease.
+pub(super) fn smartnode_counts(
+    total: usize,
+    num_nodes: usize,
+    low: u64,
+    high: u64,
+    mut run_end: impl FnMut(usize) -> usize,
+) -> Vec<u64> {
+    let (low, high) = ((low as usize).max(1), high as usize);
+    let mut counts = vec![0u64; num_nodes];
+    let mut start = 0;
+
+    for node in 0..num_nodes {
+        if start == total {
+            break;
+        }
+        let full = start.saturating_add(high); // rank that gives `high` objects to the node
+        let reached = start.saturating_add(low - 1); // rank of the object that brings it to `low`
+
+        let end = if node + 1 == num_nodes {
+            total
+        } else if reached >= total {
+            total.min(full)
+        } else {
+            let first_end = run_end(reached);
+
+            if first_end > full {
+                full // the run is cut at `high`
+            } else if first_end == total {
+                total
+            } else {
+                let next_end = run_end(first_end);
+
+                if next_end <= full {
+                    next_end // one more whole run, then the node closes
+                } else {
+                    full.max(first_end + 1) // cut at `high`, `SmartDirect` takes one object at least
+                }
+            }
+        };
+        counts[node] = (end - start) as u64;
+        start = end;
+    }
+    counts
+}
+
+/// `smartnode_counts` on sorted keys held in a slice (any type: only the runs of equal keys matter,
+/// the window passes frame positions).
+pub(super) fn smartnode_sweep<T: Copy + Eq>(
+    keys: &[T],
     num_nodes: usize,
     low: u64,
     high: u64,
 ) -> Vec<u64> {
-    let mut counts = vec![0u64; num_nodes];
-    let (mut node, mut acc) = (0usize, 0u64);
-
-    let mut index = 0;
-    while index < keys.len() {
-        let key = keys[index];
-        let mut index_neigh = index + 1;
-
-        while index_neigh < keys.len() && keys[index_neigh] == key {
-            index_neigh += 1;
-        }
-        let mut remain = (index_neigh - index) as u64; // run of identical keys
-
-        while remain > 0 {
-            if node >= num_nodes {
-                counts[num_nodes - 1] += remain; // nodes exhausted: everything goes to the last one
-                break;
-            }
-
-            if acc < low {
-                let cap = high.saturating_sub(acc);
-
-                if cap == 0 {
-                    node += 1;
-                    acc = 0;
-                    continue;
-                }
-
-                let take = cap.min(remain);
-                counts[node] += take;
-                acc += take;
-                remain -= take;
-
-                if remain > 0 && acc >= high {
-                    node += 1;
-                    acc = 0;
-                }
-            } else if acc + remain <= high {
-                counts[node] += remain; // eat the whole run, then close the node
-                remain = 0;
-                node += 1;
-                acc = 0;
-            } else {
-                let take = high.saturating_sub(acc).max(1).min(remain); // cut the run at `high`
-                counts[node] += take;
-                remain -= take;
-                node += 1;
-                acc = 0;
-            }
-        }
-        index = index_neigh;
-    }
-    counts
+    smartnode_counts(keys.len(), num_nodes, low, high, |rank| {
+        let key = keys[rank];
+        rank + keys[rank..].partition_point(|&other| other == key)
+    })
 }
 
 #[cfg(test)]
@@ -235,8 +327,14 @@ mod tests {
                     }
                 })
                 .collect();
-            let (low_ratio, high_ratio) =
-                [(0.99, 1.05), (0.9, 1.1), (0.5, 1.5), (1.0, 1.0)][rng.next(4) as usize];
+            let (low_ratio, high_ratio) = [
+                (0.99, 1.05),
+                (0.9, 1.1),
+                (0.5, 1.5),
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (1.5, 0.5), // inverted band
+            ][rng.next(6) as usize];
 
             let mut direct = SmartDirect::new(p, 16, 2);
             for (i, &key) in keys.iter().enumerate() {
@@ -287,16 +385,7 @@ mod tests {
             }
             d.rebalance(params);
 
-            let mut direct = SmartDirect::new(n, 16, 2);
-            for (i, &key) in keys.iter().enumerate() {
-                direct.insert(0, seg(key, i as u32));
-            }
-            direct.finalize(params.low_ratio, params.high_ratio);
-            let expected: Vec<(u64, Option<u64>, Option<u64>)> = direct
-                .node_distribution_rows()
-                .iter()
-                .map(|row| (row.2 as u64, row.3, row.4))
-                .collect();
+            let expected = smartdirect(&keys, n, &params);
             let got: Vec<_> = (0..n).map(|i| d.node_stats(i)).collect();
             assert_eq!(got, expected, "n={n}");
             assert_eq!(
@@ -307,5 +396,76 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 50, "only {checked} scenarios had a hotspot");
+    }
+
+    /// Counts and extreme keys of every node once `SmartDirect` has placed `keys`.
+    fn smartdirect(
+        keys: &[u64],
+        n: usize,
+        params: &MigrationParams,
+    ) -> Vec<(u64, Option<u64>, Option<u64>)> {
+        let mut direct = SmartDirect::new(n, 16, 2);
+        for (i, &key) in keys.iter().enumerate() {
+            direct.insert(0, seg(key, i as u32));
+        }
+        direct.finalize(params.low_ratio, params.high_ratio);
+        direct
+            .node_distribution_rows()
+            .iter()
+            .map(|row| (row.2 as u64, row.3, row.4))
+            .collect()
+    }
+
+    #[test]
+    fn successor_only_is_smartdirect_finalize_round_after_round() {
+        // whatever the previous layout, a rebalancing ends on the one `SmartDirect` builds from all
+        // the objects ingested so far: duplicates, shared keys and empty nodes included
+        let mut rng = Lcg(123);
+        let mut checked = 0;
+        for case in 0..300 {
+            let n = [2usize, 3, 4, 8, 16][rng.next(5) as usize];
+            let (low_ratio, high_ratio) =
+                [(0.99, 1.05), (0.95, 1.10), (0.5, 1.5), (1.0, 1.0)][rng.next(4) as usize];
+            let params = MigrationParams {
+                low_ratio,
+                high_ratio,
+                min_streak: 0,
+            };
+            let mut d = DynSmart::new(n, 8, 2, SmartStrategy::SuccessorOnly);
+            let (mut id, mut keys) = (0, Vec::new());
+
+            for round in 0..5 {
+                let hot = rng.next(200);
+                let groups = [
+                    (0, 255, rng.next(80) as usize),
+                    (hot, hot + rng.next(40), rng.next(250) as usize),
+                    (100, 100, rng.next(100) as usize),
+                    (240, 255, rng.next(100) as usize),
+                    (0, 10, rng.next(100) as usize),
+                ];
+                let all = batch(&mut rng, &groups, &mut id);
+                keys.extend(all.iter().map(|s| s.sfc_key));
+                d.ingest(high_ratio, all);
+
+                let l_high = DynSmart::global_l_high(&d.get_loads(), high_ratio);
+                let hotspot = d.get_loads().iter().any(|&load| load > l_high);
+                let report = d.rebalance(params);
+                assert_consistent(&d);
+                assert!(!d.bounds.iter().any(|bound| bound.is_wrapped()));
+                if !hotspot {
+                    assert!(!report.triggered);
+                    continue;
+                }
+                let got: Vec<_> = (0..n).map(|i| d.node_stats(i)).collect();
+                assert_eq!(
+                    got,
+                    smartdirect(&keys, n, &params),
+                    "case {case} round {round} n={n} ({low_ratio}, {high_ratio})"
+                );
+                checked += 1;
+            }
+            assert_routing_is_right(&d);
+        }
+        assert!(checked > 500, "only {checked} rounds had a hotspot");
     }
 }
