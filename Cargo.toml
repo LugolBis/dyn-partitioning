@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["smartnode", "dyn-partitioning"]
+members = ["smartnode", "dyn-partitioning", "BI"]
 
 [workspace.dependencies]
 smartnode = { path = "smartnode" }
