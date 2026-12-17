@@ -42,10 +42,9 @@ impl DynSmart {
 
 /// Net flows across the cuts once all the waves died: first the ones of the hotspots, then the ones of
 /// the nodes left under `l_low`.
-fn wave_flows(loads: &[u64], l_low: u64, is_hotspot: impl Fn(usize) -> bool) -> Vec<i128> {
+fn wave_flows(loads: &[u64], _: u64, is_hotspot: impl Fn(usize) -> bool) -> Vec<i128> {
     let (total, num_nodes) = (loads.iter().sum::<u64>(), loads.len() as u64);
     let ceil = total.div_ceil(num_nodes) as i128;
-    let floor = (total / num_nodes) as i128;
 
     // Surplus: the charge of a node is its excess over `ceil`, or minus the room it has under it
     let mut imbalance: Vec<i128> = loads.iter().map(|&load| load as i128 - ceil).collect();
@@ -53,19 +52,7 @@ fn wave_flows(loads: &[u64], l_low: u64, is_hotspot: impl Fn(usize) -> bool) -> 
         charge > 0 && is_hotspot(index)
     });
 
-    // Deficit: the same waves seen upside down, the charge is what the node lacks to reach `floor`
-    for charge in imbalance.iter_mut() {
-        *charge = floor - (*charge + ceil);
-    }
-    let tolerated = (floor - l_low as i128).max(0);
-    let deficit = emit_waves(&mut imbalance, false, |_, charge| charge > tolerated);
-
-    // a deficit that goes one way pulls objects the other way
-    let mut flows: Vec<i128> = surplus
-        .iter()
-        .zip(&deficit)
-        .map(|(surplus, deficit)| surplus - deficit)
-        .collect();
+    let mut flows: Vec<i128> = surplus;
     cancel_rotation(&mut flows);
     flows
 }
