@@ -6,7 +6,8 @@ use crate::smart_wrapper::{
 
 #[derive(Debug, Clone, Default)]
 pub struct MigrationReport {
-    /// False when nothing had to move (no hotspot, or hotspots that cannot spill).
+    /// False when nothing had to move (no hotspot, or hotspots that cannot spill; for `Waves`, no
+    /// node under Llow either).
     pub triggered: bool,
     /// Number of `Migration` records appended to this round.
     pub migrations: usize,
@@ -40,6 +41,9 @@ impl DynSmart {
     ///    node is the one of its window (its `k` ring-predecessors, itself and its `k` ring-successors)
     ///    and the band is placed around the cumulated means (see `plan_neighbors`).
     ///  - `SuccessorPredecessor`: each hotspot gives shares of its excess to both ring neighbors.
+    ///  - `Waves`: each hotspot sends its excess over the mean both ways, the nodes crossed absorb what
+    ///    they can hold under the mean; then the nodes left under Llow pull objects the same way, even
+    ///    without a hotspot (see `waves`).
     pub fn rebalance(&mut self, params: MigrationParams) -> MigrationReport {
         self.align_migration_slots();
         let loads_before = self.get_loads();
@@ -72,6 +76,10 @@ impl DynSmart {
                 self.migrate_both(&mut loads, percent_succ, percent_pred, &params),
                 None,
             ),
+            SmartStrategy::Waves => {
+                let flows = self.plan_waves(&loads, &params);
+                (self.apply_flows(&mut loads, &flows), None)
+            }
         };
 
         self.finish_rebalance(&params, loads_before, loads, applied, neighs)
@@ -535,13 +543,14 @@ mod tests {
         let mut wrapped_cases = 0;
         for case in 0..300 {
             let n = [2usize, 4, 8, 16][rng.next(4) as usize];
-            let strategy = match rng.next(4) {
+            let strategy = match rng.next(5) {
                 0 => SmartStrategy::SuccessorOnly,
                 1 => SmartStrategy::Global,
                 2 => SmartStrategy::SuccessorPredecessor(
                     rng.next(11) as f64 / 10.0,
                     rng.next(11) as f64 / 10.0,
                 ),
+                3 => SmartStrategy::Waves,
                 _ => SmartStrategy::Neighbors(rng.next(4) as usize),
             };
             let mut d = DynSmart::new(n, 8, 2, strategy);

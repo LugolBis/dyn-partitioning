@@ -91,6 +91,15 @@ pub(super) fn cheapest_circulation(flows: &[i128]) -> Vec<i128> {
     flows.iter().map(|&flow| flow - median).collect()
 }
 
+/// If every cut flows the same way, the smallest flow goes round the whole ring for nothing: remove it.
+/// The counts do not change. Unlike `cheapest_circulation` it keeps flows of both signs as they are.
+pub(super) fn cancel_rotation(flows: &mut [i128]) {
+    let lowest = flows.iter().copied().min().unwrap_or(0);
+    let highest = flows.iter().copied().max().unwrap_or(0);
+    let rotation = if lowest > 0 { lowest } else { highest.min(0) };
+    flows.iter_mut().for_each(|flow| *flow -= rotation);
+}
+
 /// Minimum length of a rayon task for `work` objects: `1` (split as much as useful) for a big job,
 /// `usize::MAX` (never split, run inline) for a small one.
 pub(super) fn min_len(work: usize) -> usize {

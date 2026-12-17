@@ -20,8 +20,6 @@
 //! The result is exactly the layout of a global sort of the run (ring order, equal keys in node
 //! order) cut at the new counts, which is what `reference_rebuild_region` (tests) computes.
 
-use std::ops::Range;
-
 use rayon::prelude::*;
 
 use super::fragments::{Seq, Storage};
@@ -211,8 +209,10 @@ impl DynSmart {
             _ => 0,
         };
 
-        // objects crossing each cut: ranks between the new cut and the old one (`new + flow`)
-        let mut moves: Vec<(usize, usize, usize, Range<usize>)> = Vec::new(); // (cut, from, to, ranks)
+        // objects crossing each cut: ranks between the new cut and the old one (`new + flow`), read
+        // round the stream, because the objects in transit can cross the closing cut as well
+        let mut moves: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (cut, from, to, rank, cost)
+        let last_rank = |rank: usize, cost: usize| (rank + cost - 1) % size;
         let mut new_rank = 0usize;
         for (step, &count) in counts[..last_step].iter().enumerate() {
             new_rank += count as usize;
@@ -221,16 +221,17 @@ impl DynSmart {
             let shift = flow.unsigned_abs() as usize;
             if flow > 0 {
                 // the cut moves back: the tail of `step` goes to `step + 1`
-                moves.push((cut, cut, node_of(step + 1), new_rank..new_rank + shift));
+                moves.push((cut, cut, node_of(step + 1), new_rank % size, shift));
             } else if flow < 0 {
                 // the cut moves forward: the head of `step + 1` goes to `step`
-                moves.push((cut, node_of(step + 1), cut, new_rank - shift..new_rank));
+                let rank = (new_rank as i128 + flow).rem_euclid(size as i128) as usize;
+                moves.push((cut, node_of(step + 1), cut, rank, shift));
             }
         }
         if closing > 0 {
-            moves.push((closing_cut, node_of(last_step), first, 0..turn));
+            moves.push((closing_cut, node_of(last_step), first, 0, turn));
         } else if closing < 0 {
-            moves.push((closing_cut, first, node_of(last_step), size - turn..size));
+            moves.push((closing_cut, first, node_of(last_step), size - turn, turn));
         }
 
         // ranks whose position or key is needed: around each new cut (the node ends at the last
@@ -247,9 +248,9 @@ impl DynSmart {
                 wanted.push(offset);
             }
         }
-        for (_, _, _, ranks) in &moves {
-            wanted.push(ranks.start);
-            wanted.push(ranks.end - 1);
+        for &(_, _, _, rank, cost) in &moves {
+            wanted.push(rank);
+            wanted.push(last_rank(rank, cost));
         }
         if closing != 0 {
             wanted.extend([0, size - 1]);
@@ -304,24 +305,19 @@ impl DynSmart {
         let bounds: Vec<KeyBound> =
             Self::layout_by(&position_at, size, &counts, lower_first, upper_last)
                 .into_iter()
-                .map(|(lower, upper)| {
-                    KeyBound::new(
-                        self.frame_key(frame_lower, lower),
-                        self.frame_key(frame_lower, upper),
-                    )
-                })
+                .map(|(lower, upper)| self.frame_bound(frame_lower, lower, upper))
                 .collect();
 
         let mut cuts = Vec::with_capacity(moves.len());
         let migrations = moves
             .into_iter()
-            .map(|(cut, from, to, ranks)| {
+            .map(|(cut, from, to, rank, cost)| {
                 cuts.push(cut);
                 Migration {
                     from,
                     to,
-                    cost: ranks.len() as u64,
-                    bound: KeyBound::new(entry(ranks.start).2, entry(ranks.end - 1).2),
+                    cost: cost as u64,
+                    bound: KeyBound::new(entry(rank).2, entry(last_rank(rank, cost)).2),
                 }
             })
             .collect();
@@ -570,38 +566,40 @@ mod tests {
                 // 4) objects crossing each cut: ranks between the new cut and the old one (`new + flow`)
                 let mut migrations = Vec::new();
                 let mut cuts = BTreeSet::new();
+                // `ranks` can go past the ends of the stream, which is a ring
                 let mut moved =
-                    |cut: usize, from: usize, to: usize, ranks: std::ops::Range<usize>| {
+                    |cut: usize, from: usize, to: usize, ranks: std::ops::Range<i128>| {
+                        let key = |rank: i128| {
+                            stream[rank.rem_euclid(stream.len() as i128) as usize]
+                                .2
+                                .sfc_key
+                        };
                         cuts.insert(cut);
                         migrations.push(Migration {
                             from,
                             to,
-                            cost: ranks.len() as u64,
-                            bound: KeyBound::new(
-                                stream[ranks.start].2.sfc_key,
-                                stream[ranks.end - 1].2.sfc_key,
-                            ),
+                            cost: (ranks.end - ranks.start) as u64,
+                            bound: KeyBound::new(key(ranks.start), key(ranks.end - 1)),
                         });
                     };
-                let mut new_rank = 0usize;
+                let mut new_rank = 0i128;
                 for (step, &count) in counts[..last_step].iter().enumerate() {
-                    new_rank += count as usize;
+                    new_rank += count as i128;
                     let cut = node_of(step);
                     let flow = flows[cut];
-                    let shift = flow.unsigned_abs() as usize;
                     if flow > 0 {
                         // the cut moves back: the tail of `step` goes to `step + 1`
-                        moved(cut, cut, node_of(step + 1), new_rank..new_rank + shift);
+                        moved(cut, cut, node_of(step + 1), new_rank..new_rank + flow);
                     } else if flow < 0 {
                         // the cut moves forward: the head of `step + 1` goes to `step`
-                        moved(cut, node_of(step + 1), cut, new_rank - shift..new_rank);
+                        moved(cut, node_of(step + 1), cut, new_rank + flow..new_rank);
                     }
                 }
-                let (size, shift) = (stream.len(), closing.unsigned_abs() as usize);
+                let size = stream.len() as i128;
                 if closing > 0 {
-                    moved(closing_cut, node_of(last_step), first, 0..shift);
+                    moved(closing_cut, node_of(last_step), first, 0..closing);
                 } else if closing < 0 {
-                    moved(closing_cut, first, node_of(last_step), size - shift..size);
+                    moved(closing_cut, first, node_of(last_step), size + closing..size);
                 }
 
                 // 5) deal the objects out again (moved, never cloned); an object relocates when its new
@@ -616,10 +614,7 @@ mod tests {
                     }
                     loads[index] = count;
                     let (lower, upper) = new_bounds[step];
-                    self.bounds[index] = KeyBound::new(
-                        self.frame_key(frame_lower, lower),
-                        self.frame_key(frame_lower, upper),
-                    );
+                    self.bounds[index] = self.frame_bound(frame_lower, lower, upper);
                 }
                 self.refresh_origin();
                 self.fingers_stale = true;
@@ -697,8 +692,8 @@ mod tests {
         }
 
         let mut rng = Lcg(2024);
-        let (mut rotated, mut wrapped, mut runs, mut degenerate) = (0, 0, 0, 0);
-        'cases: for case in 0..400 {
+        let (mut rotated, mut wrapped, mut runs) = (0, 0, 0);
+        for case in 0..400 {
             let n = [2usize, 3, 4, 8, 16][rng.next(5) as usize];
             let seed = rng.next(1_000_000);
             let (mut fast, mut slow) = (build(n, seed), build(n, seed));
@@ -724,12 +719,6 @@ mod tests {
                 assert_eq!(contents(&fast), contents(&slow), "{context}");
                 assert_eq!(fast.origin, slow.origin, "{context}");
 
-                // contrived flows (every object on one key, all of them turned) can leave arcs that do
-                // not tile the ring, in the reference as well: outside the contract, stop there
-                if !slow.bounds_are_valid() {
-                    degenerate += 1;
-                    continue 'cases;
-                }
                 for (d, loads) in [(&mut fast, &loads_fast), (&mut slow, &loads_slow)] {
                     d.sync_ring();
                     d.set_loads(1.05, loads.clone());
@@ -749,10 +738,6 @@ mod tests {
             }
             assert_routing_is_right(&fast);
         }
-        assert!(
-            degenerate < 40,
-            "{degenerate} cases ended with arcs that do not tile the ring"
-        );
         assert!(runs > 800, "only {runs} rounds moved something");
         assert!(rotated > 20, "only {rotated} rounds moved every cut");
         assert!(
@@ -933,6 +918,80 @@ mod tests {
                     d.bounds
                 );
             }
+        }
+    }
+
+    #[test]
+    fn objects_in_transit_cross_the_closing_cut() {
+        // every cut moves and a node at the end of the run passes on more than it held: what crosses
+        // the inner cuts starts (or ends) beyond the closing cut 3 -> 0. One object per key.
+        type Moves = [(usize, usize, u64, KeyBound); 4];
+        let cases: [([i128; 4], [u64; 4], Moves); 2] = [
+            (
+                // node 0 holds 64 objects and sends 100 to node 3
+                [-80, -20, 30, -100],
+                [44, 4, 14, 194],
+                [
+                    (1, 0, 80, KeyBound::new(64, 143)),
+                    (2, 1, 20, KeyBound::new(128, 147)),
+                    (2, 3, 30, KeyBound::new(162, 191)),
+                    (0, 3, 100, KeyBound::new(0, 99)),
+                ],
+            ),
+            (
+                // node 3 holds 64 objects and sends 100 to node 0
+                [-30, 20, 80, 100],
+                [194, 14, 4, 44],
+                [
+                    (1, 0, 30, KeyBound::new(64, 93)),
+                    (1, 2, 20, KeyBound::new(108, 127)),
+                    (2, 3, 80, KeyBound::new(112, 191)),
+                    (3, 0, 100, KeyBound::new(156, 255)),
+                ],
+            ),
+        ];
+        for (flows, counts, moves) in cases {
+            let mut d = one_per_key(SmartStrategy::SuccessorOnly);
+            let mut loads = d.get_loads();
+            let applied = d.apply_flows(&mut loads, &flows);
+            d.sync_ring();
+            d.set_loads(1.05, loads.clone());
+
+            assert_eq!(loads, counts, "{flows:?}");
+            let logged: Vec<_> = applied
+                .migrations
+                .iter()
+                .map(|m| (m.from, m.to, m.cost, m.bound))
+                .collect();
+            assert_eq!(logged, moves, "{flows:?}");
+            assert_consistent(&d);
+            assert_routing_is_right(&d);
+        }
+    }
+
+    #[test]
+    fn one_node_owns_the_whole_ring_and_shares_its_last_key() {
+        // all the objects on one key, and the closing cut moves: the key is on both ends of the frame,
+        // and the arc of the node that holds both must not read as this single key
+        for key in [0u64, 100, 255] {
+            let mut d = DynSmart::new(3, 8, 2, SmartStrategy::SuccessorOnly);
+            d.ingest(1.05, (0..30).map(|id| seg(key, id)).collect());
+            let mut loads = d.get_loads();
+            let hot = loads.iter().position(|&load| load == 30).unwrap();
+            // 12 objects to the successor, which passes 2 of them on, and 8 to the predecessor
+            let mut flows = [0i128; 3];
+            flows[hot] = 12;
+            flows[(hot + 1) % 3] = 2;
+            flows[(hot + 2) % 3] = -8;
+            d.apply_flows(&mut loads, &flows);
+            d.sync_ring();
+            d.set_loads(1.05, loads.clone());
+
+            assert_eq!(loads, vec![10; 3], "key {key}");
+            let lengths: u128 = d.bounds.iter().map(|bound| bound.len(255)).sum();
+            assert_eq!(lengths, 256 + 2, "key {key}: {:?}", d.bounds);
+            assert_consistent(&d);
+            assert_eq!(d.candidates(key).count(), 3, "key {key}");
         }
     }
 

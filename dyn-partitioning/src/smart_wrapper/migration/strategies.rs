@@ -226,7 +226,7 @@ impl DynSmart {
 }
 
 /// `[Llow, Lhigh]` of the SmartNode band around `mean`, as `SmartDirect::finalize` rounds it.
-fn smartnode_band(mean: f64, params: &MigrationParams) -> (u64, u64) {
+pub(super) fn smartnode_band(mean: f64, params: &MigrationParams) -> (u64, u64) {
     (
         ((mean * params.low_ratio).floor() as u64).max(1),
         (mean * params.high_ratio).ceil() as u64,

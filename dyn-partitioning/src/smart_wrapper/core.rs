@@ -110,14 +110,13 @@ impl DynSmart {
     /// The Chord successor of key 0: the node where the ids (upper bounds) start over, i.e. whose
     /// predecessor has a larger id. Its arc contains key 0 (it is the only one that may wrap), and
     /// read from it the ids never decrease. When all the ids are equal, the node that owns the rest
-    /// of the ring (wrapped, or starting at key 0).
+    /// of the ring: the one that wraps (on key 0 the others start at 0 too), or starts at key 0.
     pub(super) fn find_origin(bounds: &[KeyBound]) -> usize {
         let num_nodes = bounds.len();
         (0..num_nodes)
             .find(|&index| bounds[(index + num_nodes - 1) % num_nodes].upper > bounds[index].upper)
-            .or_else(|| {
-                (0..num_nodes).find(|&index| bounds[index].is_wrapped() || bounds[index].lower == 0)
-            })
+            .or_else(|| (0..num_nodes).find(|&index| bounds[index].is_wrapped()))
+            .or_else(|| (0..num_nodes).find(|&index| bounds[index].lower == 0))
             .unwrap_or(0)
     }
 
@@ -203,6 +202,17 @@ impl DynSmart {
             .offset(key, self.key_max())
             .unwrap_or_else(|| panic!("key {key} stored outside the bound of node {index}"));
         start + offset as i128
+    }
+
+    /// Arc of the frame positions `[lower, upper]` (the frame starts at key `frame_lower`). A frame that
+    /// ends on its first key has `2^m + 1` positions: a node that holds all of them keeps this key on its
+    /// upper end only, otherwise its arc would read as this single key.
+    pub(super) fn frame_bound(&self, frame_lower: u64, lower: i128, upper: i128) -> KeyBound {
+        let twice = upper - lower == self.ring_size();
+        KeyBound::new(
+            self.frame_key(frame_lower, lower + i128::from(twice)),
+            self.frame_key(frame_lower, upper),
+        )
     }
 
     /// Key of a frame position (the frame starts at key `frame_lower`).
