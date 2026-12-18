@@ -72,10 +72,22 @@ impl DynSmart {
     }
 
     /// Exact `(count, min_key, max_key)` of a node, the same triple as `SmartDirect::stats_of_bucket`
-    /// (`Node::stats_range` returns BUCKET STARTS, so its max can be lower than the real max key).
+    /// (`Node::stats_range` returns bucket starts, so its max can be lower than the real max key).
     /// Buckets are aligned blocks of keys, so the extremes are in the first / last bucket only.
     /// The extremes are numeric, a wrapped node holding keys 250 and 3 gives `(.., Some(3), Some(250))`.
     pub fn node_stats(&self, index: usize) -> (u64, Option<u64>, Option<u64>) {
+        let (min, max) = self.node_key_extent(index);
+        let count = self.net.nodes[index]
+            .storage
+            .values()
+            .map(|val| val.len() as u64)
+            .sum::<u64>();
+        (count, min, max)
+    }
+
+    /// `(min_key, max_key)` of `node_stats`, without walking the whole storage of the node: only its
+    /// first and last buckets are read, so it is cheap enough to be called at every round.
+    pub fn node_key_extent(&self, index: usize) -> (Option<u64>, Option<u64>) {
         let storage = &self.net.nodes[index].storage;
         let min = storage
             .first_key_value()
@@ -83,12 +95,7 @@ impl DynSmart {
         let max = storage
             .last_key_value()
             .and_then(|(_, bucket)| bucket.iter().map(|segment| segment.sfc_key).max());
-        let count = storage
-            .values()
-            .into_iter()
-            .map(|val| val.len() as u64)
-            .sum::<u64>();
-        (count, min, max)
+        (min, max)
     }
 
     pub(super) fn key_max_of(m: usize) -> u64 {
