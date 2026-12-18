@@ -6,6 +6,8 @@ description = "Résumés et figures des expériences de dyn-partitioning"
 
 [dependencies]
 rayon.workspace = true
+arrow.workspace = true
+parquet.workspace = true
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 colorous = "1.0"

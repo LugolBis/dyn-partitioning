@@ -1,4 +1,5 @@
-//! Agrégation par round de `migrations.csv` (une ligne par migration, plusieurs Go par fichier).
+//! Agrégation par round des migrations d'un run (une ligne par migration, des centaines de millions
+//! par run) : `migrations.parquet`, ou `migrations.csv` des anciens runs.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,7 +9,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
+
+use crate::columnar::{ParquetFile, u64_column};
+
+pub const PARQUET_FILE: &str = "migrations.parquet";
+pub const CSV_FILE: &str = "migrations.csv";
 
 /// Migrations d'un round : leur nombre et la somme de leurs coûts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,9 +33,47 @@ impl RoundMigrations {
 /// Rounds présents dans le fichier, par numéro croissant.
 pub type Aggregate = BTreeMap<u32, RoundMigrations>;
 
+type Partial = HashMap<u32, RoundMigrations>;
+
+/// Agrège les migrations du dossier `run` : `migrations.parquet`, ou à défaut `migrations.csv` lu par
+/// blocs de `chunk_lines` lignes.
+pub fn aggregate_run(run: &Path, chunk_lines: usize) -> Result<Aggregate> {
+    let parquet = run.join(PARQUET_FILE);
+    if parquet.exists() {
+        aggregate_parquet(&parquet)
+    } else {
+        aggregate_csv(&run.join(CSV_FILE), chunk_lines)
+    }
+}
+
+/// Agrège un fichier Parquet de migrations par round. Seules les colonnes `round` et `cost` sont
+/// lues, un row group par tâche.
+pub fn aggregate_parquet(path: &Path) -> Result<Aggregate> {
+    const COLUMNS: [&str; 2] = ["round", "cost"];
+    let context = || format!("lecture de {}", path.display());
+    let file = ParquetFile::open(path, &COLUMNS)?;
+
+    let totals = (0..file.row_groups())
+        .into_par_iter()
+        .map(|group| -> Result<Partial> {
+            let mut acc = Accumulator::default();
+            for batch in file.read(group, &COLUMNS)? {
+                let batch = batch?;
+                let (rounds, costs) = (u64_column(&batch, "round")?, u64_column(&batch, "cost")?);
+                for (round, cost) in rounds.values().iter().zip(costs.values()) {
+                    acc.add(u32::try_from(*round)?, *cost);
+                }
+            }
+            Ok(acc.finish())
+        })
+        .try_reduce(HashMap::new, merge)
+        .with_context(context)?;
+    Ok(totals.into_iter().collect())
+}
+
 /// Agrège un CSV de migrations par round. Le fichier est lu par blocs de `chunk_lines` lignes,
 /// analysés en parallèle : seul un bloc par thread est en mémoire.
-pub fn aggregate(path: &Path, chunk_lines: usize) -> Result<Aggregate> {
+pub fn aggregate_csv(path: &Path, chunk_lines: usize) -> Result<Aggregate> {
     let context = || format!("lecture de {}", path.display());
     let mut reader = BufReader::with_capacity(1 << 20, File::open(path).with_context(context)?);
 
@@ -47,15 +91,49 @@ pub fn aggregate(path: &Path, chunk_lines: usize) -> Result<Aggregate> {
     let totals = chunks
         .par_bridge()
         .map(|chunk| columns.aggregate(&chunk?))
-        .try_reduce(HashMap::new, |a, b| {
-            let (mut acc, part) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-            for (round, totals) in part {
-                acc.entry(round).or_default().add(totals);
-            }
-            Ok(acc)
-        })
+        .try_reduce(HashMap::new, merge)
         .with_context(context)?;
     Ok(totals.into_iter().collect())
+}
+
+fn merge(a: Partial, b: Partial) -> Result<Partial> {
+    let (mut acc, part) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    for (round, totals) in part {
+        acc.entry(round).or_default().add(totals);
+    }
+    Ok(acc)
+}
+
+/// Totaux par round de migrations lues dans l'ordre. Les lignes d'un round se suivent : la table
+/// n'est mise à jour qu'au changement de round.
+#[derive(Default)]
+struct Accumulator {
+    totals: Partial,
+    current: Option<(u32, RoundMigrations)>,
+}
+
+impl Accumulator {
+    fn add(&mut self, round: u32, cost: u64) {
+        let one = RoundMigrations {
+            migrations: 1,
+            cost,
+        };
+        match &mut self.current {
+            Some((r, totals)) if *r == round => totals.add(one),
+            _ => {
+                if let Some((r, totals)) = self.current.replace((round, one)) {
+                    self.totals.entry(r).or_default().add(totals);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Partial {
+        if let Some((r, totals)) = self.current.take() {
+            self.totals.entry(r).or_default().add(totals);
+        }
+        self.totals
+    }
 }
 
 /// Position des colonnes utiles.
@@ -80,10 +158,8 @@ impl Columns {
         })
     }
 
-    fn aggregate(self, chunk: &Chunk) -> Result<HashMap<u32, RoundMigrations>> {
-        let mut out: HashMap<u32, RoundMigrations> = HashMap::new();
-        // Les lignes d'un round se suivent : n'accéder à la table qu'au changement de round
-        let mut current: Option<(u32, RoundMigrations)> = None;
+    fn aggregate(self, chunk: &Chunk) -> Result<Partial> {
+        let mut acc = Accumulator::default();
 
         for (i, line) in chunk.data.split(|&b| b == b'\n').enumerate() {
             let line = line.trim_ascii_end();
@@ -97,23 +173,9 @@ impl Columns {
                     String::from_utf8_lossy(line)
                 );
             };
-            let one = RoundMigrations {
-                migrations: 1,
-                cost,
-            };
-            match &mut current {
-                Some((r, totals)) if *r == round => totals.add(one),
-                _ => {
-                    if let Some((r, totals)) = current.replace((round, one)) {
-                        out.entry(r).or_default().add(totals);
-                    }
-                }
-            }
+            acc.add(round, cost);
         }
-        if let Some((r, totals)) = current {
-            out.entry(r).or_default().add(totals);
-        }
-        Ok(out)
+        Ok(acc.finish())
     }
 
     /// `(round, cost)` d'une ligne.

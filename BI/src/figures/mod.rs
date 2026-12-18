@@ -4,7 +4,7 @@ mod distribution;
 mod migrations;
 mod run;
 
-pub use distribution::{NodeLoad, load_distribution, node_distribution};
+pub use distribution::node_distribution;
 pub use migrations::{MigrationPlot, migration_cost_per_round, migrations_per_round};
 pub use run::{amplification, benefit, cost_per_round, magnitude, overview, time};
 

@@ -1,4 +1,6 @@
 pub mod cli;
+pub mod columnar;
+pub mod distribution;
 pub mod figures;
 pub mod format;
 pub mod migrations;

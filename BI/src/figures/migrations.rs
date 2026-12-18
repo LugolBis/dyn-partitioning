@@ -1,4 +1,4 @@
-//! Comparaison des stratégies : une courbe par stratégie, tirée de `migrations.csv`.
+//! Comparaison des stratégies : une courbe par stratégie, tirée des migrations de chaque run.
 
 use anyhow::{Result, bail};
 

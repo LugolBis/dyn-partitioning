@@ -1,13 +1,9 @@
-//! Diagramme circulaire creux de la charge par node, tiré de `node_distribution.csv`.
+//! Diagramme circulaire creux de la charge par node, tiré de `node_distribution`.
 
-use std::{
-    f64::consts::{FRAC_PI_2, TAU},
-    path::Path,
-};
-
-use anyhow::{Context, Result, anyhow, bail};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::{
+    distribution::NodeLoad,
     format::{fixed, human, thousands},
     plot::{
         Align, Canvas, Color, ColorBar, Corner, Format, Handle, Legend, Rect, Stroke,
@@ -15,41 +11,6 @@ use crate::{
     },
     stats::{extent, sum},
 };
-
-/// Objets stockés par un node physique.
-#[derive(Debug, Clone, Copy)]
-pub struct NodeLoad {
-    pub pnode_idx: u64,
-    pub total_count: f64,
-}
-
-/// Lit `node_distribution.csv`, trié par `pnode_idx`.
-pub fn load_distribution(path: &Path) -> Result<Vec<NodeLoad>> {
-    let context = || format!("lecture de {}", path.display());
-    let mut reader = csv::Reader::from_path(path).with_context(context)?;
-    let header = reader.headers().with_context(context)?.clone();
-    let position = |name: &str| {
-        header
-            .iter()
-            .position(|column| column == name)
-            .ok_or_else(|| anyhow!("colonne '{name}' manquante dans {}", path.display()))
-    };
-    let (idx, count) = (position("pnode_idx")?, position("total_count")?);
-
-    let mut nodes = Vec::new();
-    for record in reader.records() {
-        let record = record.with_context(context)?;
-        nodes.push(NodeLoad {
-            pnode_idx: record[idx].parse().with_context(context)?,
-            total_count: record[count].parse().with_context(context)?,
-        });
-    }
-    if nodes.is_empty() {
-        bail!("aucun node dans {}", path.display());
-    }
-    nodes.sort_by_key(|node| node.pnode_idx);
-    Ok(nodes)
-}
 
 /// Repère polaire : angle nul en haut, sens horaire, l'origine des rayons étant au bord du trou.
 struct Polar {
@@ -100,8 +61,11 @@ impl Polar {
 
 /// Un secteur par node, de même angle. Le bord extérieur s'éloigne du centre proportionnellement au
 /// nombre d'objets stockés ; la couleur suit la même valeur. Un cercle pointillé marque la charge
-/// moyenne. `nodes` n'est pas vide.
-pub fn node_distribution(nodes: &[NodeLoad]) -> Canvas {
+/// moyenne. `round`, s'il est connu, est rappelé dans le titre. `nodes` n'est pas vide.
+///
+/// Les échelles s'adaptent à chaque appel : d'une image à l'autre d'un time lapse, la position du
+/// cercle de la charge moyenne par rapport au bord montre l'équilibre.
+pub fn node_distribution(nodes: &[NodeLoad], round: Option<u64>) -> Canvas {
     const SIZE: (f64, f64) = (8.5 * 72.0, 8.0 * 72.0);
     /// Rayon du trou, en fraction du rayon total.
     const HOLE: f64 = 0.35;
@@ -120,7 +84,8 @@ pub fn node_distribution(nodes: &[NodeLoad]) -> Canvas {
         center: (266.0, 288.0),
         hole: HOLE * OUTER,
         outer: OUTER,
-        max_value: (max * 1.05).max(f64::MIN_POSITIVE),
+        // Aucun objet (premiers rounds) : une échelle quelconque, aucun secteur n'est tracé
+        max_value: if max > 0.0 { max * 1.05 } else { 1.0 },
     };
     let width = TAU / n as f64;
     let mut canvas = Canvas::new(SIZE.0, SIZE.1);
@@ -192,7 +157,11 @@ pub fn node_distribution(nodes: &[NodeLoad]) -> Canvas {
     let summary = [
         format!("{n} nodes"),
         format!("{} objets", thousands(total, 0, ' ')),
-        format!("max / moyenne = {}", fixed(max / mean, 2)),
+        if mean > 0.0 {
+            format!("max / moyenne = {}", fixed(max / mean, 2))
+        } else {
+            "max / moyenne : -".to_string()
+        },
     ];
     for (i, line) in summary.iter().enumerate() {
         let baseline = polar.center.1 + 4.0 + (i as f64 - 1.0) * 13.0;
@@ -204,8 +173,12 @@ pub fn node_distribution(nodes: &[NodeLoad]) -> Canvas {
             Color::BLACK,
         );
     }
+    let title = match round {
+        Some(round) => format!("Objets stockés par node physique, fin du round {round}"),
+        None => "Objets stockés par node physique".to_string(),
+    };
     for (i, line) in [
-        "Objets stockés par node physique",
+        title.as_str(),
         "(angle = pnode_idx, épaisseur = total_count)",
     ]
     .iter()

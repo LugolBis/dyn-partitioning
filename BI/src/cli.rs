@@ -5,15 +5,17 @@ use std::{
     fs,
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
+    distribution::{self, Distribution, RoundLoads},
     figures::{self, MigrationPlot},
-    migrations::aggregate,
+    migrations::aggregate_run,
     plot::{Canvas, ImageFormat},
     rounds::{Round, load},
     summary::summary_text,
@@ -59,9 +61,14 @@ struct Args {
     #[arg(long, value_name = "N")]
     rounds: Option<NonZeroUsize>,
 
-    /// Nombre de lignes de migrations.csv lues par bloc
+    /// Nombre de lignes de migrations.csv lues par bloc (anciens runs, sans migrations.parquet)
     #[arg(long, value_name = "LIGNES", default_value = "10000")]
     chunksize: NonZeroUsize,
+
+    /// Trace aussi la distribution des nodes à la fin de chaque round (ou d'un round sur PAS, le
+    /// dernier toujours compris), pour un time lapse : <out>/<stratégie>/distribution_rounds/
+    #[arg(long, value_name = "PAS", num_args = 0..=1, default_missing_value = "1")]
+    timelapse: Option<NonZeroUsize>,
 
     /// Taille des fenêtres glissantes, en rounds (1 = aucun lissage)
     #[arg(long, value_name = "ROUNDS", default_value = "100")]
@@ -131,7 +138,7 @@ fn check_update(run: &Path, res_dir: &Path) -> Result<(String, PathBuf)> {
 fn process_run(strategy: &str, run: &Path, args: &Args) -> Result<Vec<PathBuf>> {
     let rounds_path = run.join("rounds.csv");
     let rounds = load(&rounds_path, args.nodes.get())?;
-    let nodes = figures::load_distribution(&run.join("node_distribution.csv"))?;
+    let (last_round, nodes) = distribution::load_final(run)?;
     let out = args.out.join(strategy);
     fs::create_dir_all(&out).with_context(|| format!("création de {}", out.display()))?;
 
@@ -166,7 +173,11 @@ fn process_run(strategy: &str, run: &Path, args: &Args) -> Result<Vec<PathBuf>> 
     };
     let save_distribution = || -> Result<PathBuf> {
         let path = out.join("distribution_nodes.png");
-        figures::node_distribution(&nodes).save(&path, ImageFormat::Png, args.dpi.get())?;
+        figures::node_distribution(&nodes, last_round).save(
+            &path,
+            ImageFormat::Png,
+            args.dpi.get(),
+        )?;
         Ok(path)
     };
     let (figures, distribution) = rayon::join(
@@ -185,7 +196,80 @@ fn process_run(strategy: &str, run: &Path, args: &Args) -> Result<Vec<PathBuf>> 
     for path in &paths {
         println!("  -> {}", path.display());
     }
+
+    if let Some(step) = args.timelapse {
+        timelapse(strategy, run, &out, step.get(), args.dpi.get())?;
+    }
     Ok(paths)
+}
+
+/// Une image de la distribution des nodes par round retenu (un sur `step`, le dernier toujours
+/// compris), dans `<out>/distribution_rounds/round_<round>.png`. Les images d'un appel précédent y
+/// sont d'abord effacées : le dossier ne contient que la séquence produite.
+fn timelapse(strategy: &str, run: &Path, out: &Path, step: usize, dpi: u32) -> Result<()> {
+    let path = run.join(distribution::PARQUET_FILE);
+    if !path.exists() {
+        eprintln!(
+            "Time lapse de {strategy} ignoré : pas de {} dans {} (run antérieur au stockage par round)",
+            distribution::PARQUET_FILE,
+            run.display()
+        );
+        return Ok(());
+    }
+    let distribution = Distribution::open(&path)?;
+    let rounds = distribution.rounds();
+    let mut indexes: Vec<usize> = (0..rounds).step_by(step).collect();
+    if let Some(last) = rounds.checked_sub(1)
+        && indexes.last() != Some(&last)
+    {
+        indexes.push(last);
+    }
+
+    let dir = out.join("distribution_rounds");
+    clear_frames(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
+    let width = rounds.saturating_sub(1).to_string().len().max(5);
+    let total = indexes.len();
+    println!(
+        "Time lapse : {total} images de {rounds} rounds -> {}",
+        dir.display()
+    );
+
+    let done = AtomicUsize::new(0);
+    indexes.par_iter().try_for_each(|&index| -> Result<()> {
+        let RoundLoads { round, nodes } = distribution.round(index)?;
+        let path = dir.join(format!("round_{round:0width$}.png"));
+        figures::node_distribution(&nodes, Some(round)).save(&path, ImageFormat::Png, dpi)?;
+
+        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if done.is_multiple_of(total.div_ceil(10).max(1)) || done == total {
+            println!("  {strategy} : {done}/{total} images");
+        }
+        Ok(())
+    })?;
+    println!(
+        "  vidéo : ffmpeg -framerate 30 -pattern_type glob -i '{}/round_*.png' \
+         -vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' -pix_fmt yuv420p {}",
+        dir.display(),
+        out.join("distribution_timelapse.mp4").display()
+    );
+    Ok(())
+}
+
+/// Efface les `round_*.png` de `dir`, s'il existe.
+fn clear_frames(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let context = || format!("nettoyage de {}", dir.display());
+    for entry in fs::read_dir(dir).with_context(context)? {
+        let path = entry.with_context(context)?.path();
+        let file = name(&path);
+        if path.is_file() && file.starts_with("round_") && file.ends_with(".png") {
+            fs::remove_file(&path).with_context(context)?;
+        }
+    }
+    Ok(())
 }
 
 /// Comparaison des migrations de toutes les stratégies ; renvoie les chemins des figures.
@@ -193,7 +277,7 @@ fn process_shared(runs: &BTreeMap<String, PathBuf>, args: &Args) -> Result<Vec<P
     let strategies = runs
         .iter()
         .map(|(strategy, run)| {
-            let rounds = aggregate(&run.join("migrations.csv"), args.chunksize.get())?;
+            let rounds = aggregate_run(run, args.chunksize.get())?;
             Ok((strategy.clone(), rounds))
         })
         .collect::<Result<Vec<_>>>()?;
