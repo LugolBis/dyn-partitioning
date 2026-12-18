@@ -1,8 +1,8 @@
 //! Experiment runner for `DynSmart` (SmartNode with batched ingestion and dynamic rebalancing).
 //!
 //! Flow: parquet -> rounds of `placement.rebalance_window` seconds -> for each round, every config
-//! `ingest`s then `rebalance`s its own `DynSmart` (strategy and ratios from `placement`) -> CSV
-//! exports -> sanity probe -> query windows.
+//! `ingest`s then `rebalance`s its own `DynSmart` (strategy and ratios from `placement`) and writes
+//! the round to its Parquet files -> CSV exports -> sanity probe -> query windows.
 //!
 //! Several configs can run together: the parquet is read once, every round is handed to all the
 //! `DynSmart` (one per config) and they consume it in parallel, each one writing its own run
@@ -13,6 +13,7 @@ use super::{
         batch_rows, check_cfg_consistency, create_csv, make_run_dir, opt, run_stamp, sanity_probe,
         std_dev,
     },
+    outputs::RoundFiles,
     reader::{IngestStats, ingest_parquet},
 };
 
@@ -49,6 +50,8 @@ struct Run<'a> {
     dyn_smart: DynSmart,
     params: MigrationParams,
     rounds_csv: BufWriter<File>,
+    /// `migrations.parquet` and `node_distribution.parquet`, until `finish` closes them.
+    round_files: Option<RoundFiles>,
     round: usize,
     total_rebalance_ms: u128,
 }
@@ -84,6 +87,7 @@ impl<'a> Run<'a> {
              objects_moved,objects_relocated,unresolved,max_load_before,max_load_after,std_before,std_after"
         )
         .ok();
+        let round_files = Some(RoundFiles::create(&run_dir));
 
         Self {
             cfg,
@@ -93,12 +97,13 @@ impl<'a> Run<'a> {
             dyn_smart,
             params,
             rounds_csv,
+            round_files,
             round: 0,
             total_rebalance_ms: 0,
         }
     }
 
-    /// One round: `ingest` the segments, then `rebalance`.
+    /// One round: `ingest` the segments, then `rebalance`, then write the round.
     fn on_round(&mut self, segments: Vec<Segment>) {
         let rows = segments.len();
         let round = self.round;
@@ -128,6 +133,9 @@ impl<'a> Run<'a> {
         )
         .ok();
         self.rounds_csv.flush().ok();
+        if let Some(files) = &mut self.round_files {
+            files.write_round(round, &self.dyn_smart);
+        }
         println!(
             "[{} round {round}] +{rows} rows (total {total}) | rebalance: triggered={} cuts={} moved={} relocated={} | \
              max load {max_before} -> {max_after} | unresolved={} | {rebalance_ms} ms",
@@ -141,8 +149,12 @@ impl<'a> Run<'a> {
         self.round += 1;
     }
 
-    /// Everything after the last round: timings, CSV exports, summary, sanity probe, query windows.
-    fn finish(&self, stats: &IngestStats, ingest_and_rebalance_ms: u128, configs: usize) {
+    /// Everything after the last round: Parquet footers, timings, CSV exports, summary, sanity probe,
+    /// query windows.
+    fn finish(&mut self, stats: &IngestStats, ingest_and_rebalance_ms: u128, configs: usize) {
+        if let Some(files) = self.round_files.take() {
+            files.close();
+        }
         let (run_dir, cfg, dyn_smart, label) =
             (&self.run_dir, self.cfg, &self.dyn_smart, &self.label);
 
@@ -275,7 +287,7 @@ pub fn run_experiment(cfgs: &Vec<Config>, memory_optimization: bool) {
     );
 
     // exports and queries: the runs do not share anything anymore
-    runs.par_iter()
+    runs.par_iter_mut()
         .for_each(|run| run.finish(&stats, ingest_and_rebalance_ms, total));
 
     println!(
@@ -358,16 +370,10 @@ fn write_params_snapshot(run_dir: &Path, cfg: &Config, legacy: &sn::Config) {
     }
 }
 
-/// Same files and columns as the other placements (pnode level), plus the DynSmart ones:
-/// `node_bounds.csv`, `migrations.csv`, `node_history.csv`.
+/// State of the nodes after the last round (pnode level): `node_ranges.csv` like the other placements,
+/// and `node_bounds.csv`. The node distribution and the migrations are written round by round in
+/// Parquet (see `outputs`).
 fn export_csvs(run_dir: &Path, net: &DynSmart) {
-    // node_distribution.csv
-    let mut f = create_csv(run_dir, "node_distribution.csv");
-    writeln!(f, "pnode_idx,node_id,total_count,min_key,max_key").ok();
-    for (idx, id, total, mn, mx) in net.node_distribution_rows() {
-        writeln!(f, "{},{},{},{},{}", idx, id, total, opt(mn), opt(mx)).ok();
-    }
-
     // node_ranges.csv (responsibility = bound clamped to the ingested keys, like SmartDirect)
     let ranges = net.export_node_ranges();
     let mut f = create_csv(run_dir, "node_ranges.csv");
@@ -414,20 +420,5 @@ fn export_csvs(run_dir: &Path, net: &DynSmart) {
             bound.is_wrapped()
         )
         .ok();
-    }
-
-    // migrations.csv: one line per moved cut and round (hop by hop); key_lower > key_upper when the
-    // moved keys straddle key 0
-    let mut f = create_csv(run_dir, "migrations.csv");
-    writeln!(f, "round,from,to,cost,key_lower,key_upper").ok();
-    for (round, migrations) in net.migration_log().iter().enumerate() {
-        for m in migrations {
-            writeln!(
-                f,
-                "{},{},{},{},{},{}",
-                round, m.from, m.to, m.cost, m.bound.lower, m.bound.upper
-            )
-            .ok();
-        }
     }
 }

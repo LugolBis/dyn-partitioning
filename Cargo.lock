@@ -384,11 +384,13 @@ name = "bi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrow",
  "clap",
  "colorous",
  "csv",
  "memchr",
  "open",
+ "parquet",
  "rayon",
  "resvg",
  "svg2pdf",
