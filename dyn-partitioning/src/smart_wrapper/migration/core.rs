@@ -6,8 +6,7 @@ use crate::smart_wrapper::{
 
 #[derive(Debug, Clone, Default)]
 pub struct MigrationReport {
-    /// False when nothing had to move (no hotspot, or hotspots that cannot spill; for `Waves`, no
-    /// node under Llow either).
+    /// False when nothing had to move (no hotspot, or hotspots that cannot spill).
     pub triggered: bool,
     /// Number of `Migration` records appended to this round.
     pub migrations: usize,
@@ -42,8 +41,8 @@ impl DynSmart {
     ///    and the band is placed around the cumulated means (see `plan_neighbors`).
     ///  - `SuccessorPredecessor`: each hotspot gives shares of its excess to both ring neighbors.
     ///  - `Waves`: each hotspot sends its excess over the mean both ways, the nodes crossed absorb what
-    ///    they can hold under the mean; then the nodes left under Llow pull objects the same way, even
-    ///    without a hotspot (see `waves`).
+    ///    they can hold under the mean. Nothing moves without a hotspot, and a node under Llow only
+    ///    absorbs (see `waves`).
     pub fn rebalance(&mut self, params: MigrationParams) -> MigrationReport {
         self.align_migration_slots();
         let loads_before = self.get_loads();
@@ -489,11 +488,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not implemented")]
-    fn successor_predecessor_is_not_implemented() {
+    fn successor_predecessor_does_nothing_without_hotspot() {
+        // one object on 4 nodes: mean 0.25, Lhigh = 1, nobody is over it
         let mut d = DynSmart::new(4, 8, 2, SmartStrategy::SuccessorPredecessor(0.5, 0.5));
         d.ingest(1.05, vec![seg(1, 0)]);
-        d.rebalance(MigrationParams::default());
+        let report = d.rebalance(MigrationParams::default());
+        assert!(!report.triggered && report.unresolved.is_empty());
+        assert_eq!(d.get_loads().iter().sum::<u64>(), 1);
     }
 
     #[test]
