@@ -66,6 +66,7 @@ impl DynSmart {
                 Some(flows) => (self.apply_flows(&mut loads, &flows), None),
                 None => (Applied::default(), None),
             },
+            SmartStrategy::OP => (Applied::default(), None),
             SmartStrategy::Neighbors(neighs) => {
                 match self.plan_neighbors(&loads, &params, neighs) {
                     Some(flows) => (self.apply_flows(&mut loads, &flows), Some(neighs)),

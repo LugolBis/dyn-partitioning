@@ -51,6 +51,8 @@ pub enum SmartStrategy {
     /// hold under the mean. The nodes left under Llow then send the opposite waves, which pull objects.\
     /// Every node ends up in [Llow, Lhigh], without aiming at the exact mean as `Global` does.
     Waves,
+    /// Do nothing and preserve hotspot and natural key distribution based on ingested data.
+    OP,
 }
 
 /// Result of a range query (mirror of `Network::query_range_with_nodes`).

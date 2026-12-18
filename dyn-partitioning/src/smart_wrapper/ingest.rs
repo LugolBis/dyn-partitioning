@@ -79,6 +79,7 @@ impl DynSmart {
             SmartStrategy::SuccessorOnly
             | SmartStrategy::Global
             | SmartStrategy::Waves
+            | SmartStrategy::OP
             | SmartStrategy::SuccessorPredecessor(_, _) => {
                 let total: u64 = loads.iter().sum();
                 let mean = total as f64 / num_nodes as f64;
