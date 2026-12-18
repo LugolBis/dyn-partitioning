@@ -4,6 +4,7 @@
 *.txt
 *.csv
 *.CSV
+*.parquet
 
 # dyn-partitioning/BI
 BI/**/*.png
