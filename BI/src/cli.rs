@@ -5,12 +5,14 @@ use std::{
     fs,
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::mpsc,
+    thread,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use resvg::tiny_skia::Pixmap;
 
 use crate::{
     distribution::{self, Distribution, RoundLoads},
@@ -19,7 +21,12 @@ use crate::{
     plot::{Canvas, ImageFormat},
     rounds::{Round, load},
     summary::summary_text,
+    video::{Video, check_ffmpeg},
 };
+
+/// Histogramme de la distribution des nodes au dernier round, et vidéo de tous les rounds.
+const HISTOGRAM_FILE: &str = "histogramme_nodes.png";
+const TIMELAPSE_FILE: &str = "histogramme_timelapse.mp4";
 
 /// Résume et trace les runs de dyn-partitioning.
 ///
@@ -65,10 +72,15 @@ struct Args {
     #[arg(long, value_name = "LIGNES", default_value = "10000")]
     chunksize: NonZeroUsize,
 
-    /// Trace aussi la distribution des nodes à la fin de chaque round (ou d'un round sur PAS, le
-    /// dernier toujours compris), pour un time lapse : <out>/<stratégie>/distribution_rounds/
+    /// Monte avec ffmpeg la vidéo des histogrammes de la distribution des nodes, un par round (ou
+    /// un tous les PAS rounds, le dernier toujours compris) : <out>/<stratégie>/histogramme_timelapse.mp4.
+    /// Les images ne sont pas gardées, sauf celle du dernier round (histogramme_nodes.png)
     #[arg(long, value_name = "PAS", num_args = 0..=1, default_missing_value = "1")]
     timelapse: Option<NonZeroUsize>,
+
+    /// Images par seconde de la vidéo de --timelapse
+    #[arg(long, value_name = "IMAGES", default_value = "30")]
+    fps: NonZeroU32,
 
     /// Taille des fenêtres glissantes, en rounds (1 = aucun lissage)
     #[arg(long, value_name = "ROUNDS", default_value = "100")]
@@ -171,14 +183,25 @@ fn process_run(strategy: &str, run: &Path, args: &Args) -> Result<Vec<PathBuf>> 
         canvas.save(&path, args.format, args.dpi.get())?;
         Ok(Some(path))
     };
-    let save_distribution = || -> Result<PathBuf> {
+    let save_distribution = || -> Result<Vec<PathBuf>> {
         let path = out.join("distribution_nodes.png");
         figures::node_distribution(&nodes, last_round).save(
             &path,
             ImageFormat::Png,
             args.dpi.get(),
         )?;
-        Ok(path)
+        let mut paths = vec![path];
+        // Sans min_key ni max_key (anciens CSV), les barres n'auraient pas de largeur
+        if nodes.iter().any(|node| node.stored_keys > 0) {
+            let path = out.join(HISTOGRAM_FILE);
+            figures::node_histogram(&nodes, last_round).save(
+                &path,
+                ImageFormat::Png,
+                args.dpi.get(),
+            )?;
+            paths.push(path);
+        }
+        Ok(paths)
     };
     let (figures, distribution) = rayon::join(
         || {
@@ -191,22 +214,31 @@ fn process_run(strategy: &str, run: &Path, args: &Args) -> Result<Vec<PathBuf>> 
     );
 
     let mut paths: Vec<PathBuf> = figures?.into_iter().flatten().collect();
-    paths.push(distribution?);
+    paths.extend(distribution?);
     println!("Figures :");
     for path in &paths {
         println!("  -> {}", path.display());
     }
 
     if let Some(step) = args.timelapse {
-        timelapse(strategy, run, &out, step.get(), args.dpi.get())?;
+        paths.extend(timelapse(strategy, run, &out, step.get(), args)?);
     }
     Ok(paths)
 }
 
-/// Une image de la distribution des nodes par round retenu (un sur `step`, le dernier toujours
-/// compris), dans `<out>/distribution_rounds/round_<round>.png`. Les images d'un appel précédent y
-/// sont d'abord effacées : le dossier ne contient que la séquence produite.
-fn timelapse(strategy: &str, run: &Path, out: &Path, step: usize, dpi: u32) -> Result<()> {
+/// Vidéo `<out>/histogramme_timelapse.mp4` des histogrammes de la distribution des nodes, un par
+/// round retenu (un sur `step`, le dernier toujours compris) ; renvoie son chemin, s'il y en a une.
+///
+/// Les images sont rendues en parallèle, par lots, et passées à ffmpeg dans l'ordre des rounds au
+/// fil du rendu : aucune n'est écrite sur le disque, et seul un lot ou deux est en mémoire. Celle du
+/// dernier round reste en image statique (`histogramme_nodes.png`, tracée par `process_run`).
+fn timelapse(
+    strategy: &str,
+    run: &Path,
+    out: &Path,
+    step: usize,
+    args: &Args,
+) -> Result<Option<PathBuf>> {
     let path = run.join(distribution::PARQUET_FILE);
     if !path.exists() {
         eprintln!(
@@ -214,7 +246,7 @@ fn timelapse(strategy: &str, run: &Path, out: &Path, step: usize, dpi: u32) -> R
             distribution::PARQUET_FILE,
             run.display()
         );
-        return Ok(());
+        return Ok(None);
     }
     let distribution = Distribution::open(&path)?;
     let rounds = distribution.rounds();
@@ -225,51 +257,67 @@ fn timelapse(strategy: &str, run: &Path, out: &Path, step: usize, dpi: u32) -> R
         indexes.push(last);
     }
 
-    let dir = out.join("distribution_rounds");
-    clear_frames(&dir)?;
-    fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-    let width = rounds.saturating_sub(1).to_string().len().max(5);
-    let total = indexes.len();
+    let video_path = out.join(TIMELAPSE_FILE);
+    let (total, fps, dpi) = (indexes.len(), args.fps.get(), args.dpi.get());
     println!(
-        "Time lapse : {total} images de {rounds} rounds -> {}",
-        dir.display()
+        "Time lapse : {total} histogrammes de {rounds} rounds -> {}",
+        video_path.display()
     );
 
-    let done = AtomicUsize::new(0);
-    indexes.par_iter().try_for_each(|&index| -> Result<()> {
+    let render = |&index: &usize| -> Result<Pixmap> {
         let RoundLoads { round, nodes } = distribution.round(index)?;
-        let path = dir.join(format!("round_{round:0width$}.png"));
-        figures::node_distribution(&nodes, Some(round)).save(&path, ImageFormat::Png, dpi)?;
+        figures::node_histogram(&nodes, Some(round)).rasterize(dpi)
+    };
+    // Quelques images par thread et par lot : le rendu d'un lot recouvre l'encodage du précédent.
+    // Une erreur de rendu passe aussi par le canal : l'encodeur abandonne alors la vidéo
+    let batch = 2 * rayon::current_num_threads();
+    let (sender, receiver) = mpsc::sync_channel::<Result<Pixmap>>(batch);
+    let frames = thread::scope(|scope| {
+        let encoder = scope.spawn(|| -> Result<usize> {
+            let mut video: Option<Video> = None;
+            for frame in receiver {
+                let frame = frame?;
+                let video = match &mut video {
+                    Some(video) => video,
+                    None => video.insert(Video::start(
+                        &video_path,
+                        (frame.width(), frame.height()),
+                        fps,
+                    )?),
+                };
+                video.push(&frame)?;
+            }
+            video.map_or(Ok(0), Video::finish)
+        });
 
-        let done = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if done.is_multiple_of(total.div_ceil(10).max(1)) || done == total {
-            println!("  {strategy} : {done}/{total} images");
+        let mut sent = 0;
+        'batches: for chunk in indexes.chunks(batch) {
+            let frames: Vec<Result<Pixmap>> = chunk.par_iter().map(render).collect();
+            for frame in frames {
+                let failed = frame.is_err();
+                // Envoi refusé : l'encodeur s'est arrêté sur une erreur, qu'il rend ci-dessous
+                if sender.send(frame).is_err() || failed {
+                    break 'batches;
+                }
+                sent += 1;
+                if sent % total.div_ceil(10).max(1) == 0 || sent == total {
+                    println!("  {strategy} : {sent}/{total} histogrammes");
+                }
+            }
         }
-        Ok(())
-    })?;
+        drop(sender);
+        encoder
+            .join()
+            .map_err(|_| anyhow!("l'encodage de la vidéo a paniqué"))?
+    })
+    .with_context(|| format!("time lapse de {strategy}"))?;
+
     println!(
-        "  vidéo : ffmpeg -framerate 30 -pattern_type glob -i '{}/round_*.png' \
-         -vf 'scale=trunc(iw/2)*2:trunc(ih/2)*2' -pix_fmt yuv420p {}",
-        dir.display(),
-        out.join("distribution_timelapse.mp4").display()
+        "  -> {} ({frames} images, {:.0} s à {fps} images/s)",
+        video_path.display(),
+        frames as f64 / f64::from(fps)
     );
-    Ok(())
-}
-
-/// Efface les `round_*.png` de `dir`, s'il existe.
-fn clear_frames(dir: &Path) -> Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    let context = || format!("nettoyage de {}", dir.display());
-    for entry in fs::read_dir(dir).with_context(context)? {
-        let path = entry.with_context(context)?.path();
-        let file = name(&path);
-        if path.is_file() && file.starts_with("round_") && file.ends_with(".png") {
-            fs::remove_file(&path).with_context(context)?;
-        }
-    }
-    Ok(())
+    Ok(Some(video_path))
 }
 
 /// Comparaison des migrations de toutes les stratégies ; renvoie les chemins des figures.
@@ -308,6 +356,9 @@ fn process_shared(runs: &BTreeMap<String, PathBuf>, args: &Args) -> Result<Vec<P
 
 pub fn main() -> Result<()> {
     let args = Args::parse();
+    if args.timelapse.is_some() {
+        check_ffmpeg()?;
+    }
 
     let mut runs = latest_runs(&args.res_dir)?;
     let to_process = match &args.update {
