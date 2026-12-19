@@ -8,3 +8,4 @@ pub mod plot;
 pub mod rounds;
 pub mod stats;
 pub mod summary;
+pub mod video;
