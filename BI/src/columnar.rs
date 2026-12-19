@@ -47,6 +47,18 @@ impl ParquetFile {
         &self.path
     }
 
+    /// Valeur de la clé `key` des métadonnées du fichier.
+    pub fn key_value(&self, key: &str) -> Option<&str> {
+        self.metadata
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == key)?
+            .value
+            .as_deref()
+    }
+
     pub fn row_groups(&self) -> usize {
         self.metadata.metadata().num_row_groups()
     }
@@ -76,6 +88,20 @@ impl ParquetFile {
                 .build()?,
         )
     }
+}
+
+/// Colonne d'entiers positifs dont certaines valeurs peuvent manquer.
+pub fn optional_u64_column(batch: &RecordBatch, name: &str) -> Result<Vec<Option<u64>>> {
+    let array = batch
+        .column_by_name(name)
+        .ok_or_else(|| anyhow!("colonne '{name}' manquante"))?;
+    let converted = cast(array, &DataType::UInt64)
+        .with_context(|| format!("colonne '{name}' : entiers positifs attendus"))?;
+    // Les valeurs négatives deviennent manquantes à la conversion
+    if converted.null_count() != array.null_count() {
+        bail!("colonne '{name}' : valeurs négatives");
+    }
+    Ok(converted.as_primitive::<UInt64Type>().iter().collect())
 }
 
 /// Colonne d'entiers positifs sans valeur manquante, convertie en `u64`.
