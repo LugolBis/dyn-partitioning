@@ -262,6 +262,22 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_arc_of_a_wrapped_node_crosses_key_0() {
+        let mut d = wrapped_ring();
+        // node 3 owns [192, 255] ∪ [0, 10]: keys on the side of key_max only, then on both sides
+        d.ingest(1.05, vec![seg(200, 0), seg(250, 1)]);
+        assert_eq!(d.stored_arc(3), Some(KeyBound::new(200, 250)));
+        d.ingest(1.05, vec![seg(3, 2), seg(7, 3), seg(9, 4)]);
+        assert_eq!(d.stored_arc(3), Some(KeyBound::new(200, 9)));
+        assert_eq!(d.node_key_extent(3), (Some(3), Some(250)));
+
+        // a node that does not wrap keeps its numeric extremes, an empty one has none
+        d.ingest(1.05, vec![seg(20, 5), seg(40, 6)]);
+        assert_eq!(d.stored_arc(0), Some(KeyBound::new(20, 40)));
+        assert_eq!(d.stored_arc(1), None);
+    }
+
+    #[test]
     fn a_wrapped_node_owns_both_ends_of_the_ring() {
         let d = wrapped_ring();
         assert_eq!(d.bounds[3], KeyBound::new(192, 10));

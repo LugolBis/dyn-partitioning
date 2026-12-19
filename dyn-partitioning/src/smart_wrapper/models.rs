@@ -48,8 +48,10 @@ pub enum SmartStrategy {
     /// predecessors / successors instead of the global one.
     Neighbors(usize),
     /// Each hotspot sends its excess both ways as damped waves: every node crossed absorbs what it can
-    /// hold under the mean. The nodes left under Llow then send the opposite waves, which pull objects.\
-    /// Every node ends up in [Llow, Lhigh], without aiming at the exact mean as `Global` does.
+    /// hold under the mean. A node under Llow does not emit anything, it only absorbs the waves that
+    /// cross it.\
+    /// Every hotspot goes down to the mean and no node ends over Lhigh (if `high_ratio >= 1`), without
+    /// aiming at the exact mean as `Global` does.
     Waves,
     /// Do nothing and preserve hotspot and natural key distribution based on ingested data.
     OP,
@@ -69,7 +71,7 @@ pub struct RangeHits<'a> {
 /// Parameters of one rebalancing.
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationParams {
-    /// lower ratio of the SmartNode band (used by `SuccessorOnly`, `Neighbors` and `Waves`).
+    /// lower ratio of the SmartNode band (used by `SuccessorOnly` and `Neighbors`).
     pub low_ratio: f64,
     /// Lhigh = ceil(mean · θhigh).
     pub high_ratio: f64,
