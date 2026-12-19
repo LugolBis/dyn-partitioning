@@ -98,6 +98,45 @@ impl DynSmart {
         (min, max)
     }
 
+    /// First and last key stored by `index`, read clockwise from its lower bound, `None` if it
+    /// stores nothing. Unlike `node_key_extent` (numeric extremes), the arc is wrapped
+    /// (`lower > upper`) when the stored keys straddle key 0, which only the node whose own arc wraps
+    /// can do: its `upper - lower` then counts the keys it really spans, not the whole ring.
+    pub fn stored_arc(&self, index: usize) -> Option<KeyBound> {
+        let (Some(min), Some(max)) = self.node_key_extent(index) else {
+            return None;
+        };
+        let upper = self.bounds[index].upper;
+        if !self.bounds[index].is_wrapped() || max <= upper || min > upper {
+            return Some(KeyBound::new(min, max));
+        }
+
+        // Keys on both sides of key 0: the arc starts at the smallest key after `upper` (the side of
+        // key_max) and ends at the largest one up to `upper`. Buckets are aligned blocks of keys, so
+        // only the bucket holding `upper` mixes both sides.
+        let storage = &self.net.nodes[index].storage;
+        let first = storage
+            .range(..=upper)
+            .next_back()
+            .into_iter()
+            .chain(storage.range(upper + 1..))
+            .find_map(|(_, bucket)| {
+                bucket
+                    .iter()
+                    .map(|segment| segment.sfc_key)
+                    .filter(|&key| key > upper)
+                    .min()
+            });
+        let last = storage.range(..=upper).rev().find_map(|(_, bucket)| {
+            bucket
+                .iter()
+                .map(|segment| segment.sfc_key)
+                .filter(|&key| key <= upper)
+                .max()
+        });
+        Some(KeyBound::new(first.unwrap_or(min), last.unwrap_or(max)))
+    }
+
     pub(super) fn key_max_of(m: usize) -> u64 {
         if m >= 64 { u64::MAX } else { (1u64 << m) - 1 }
     }
