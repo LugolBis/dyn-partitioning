@@ -87,7 +87,7 @@ impl<'a> Run<'a> {
              objects_moved,objects_relocated,unresolved,max_load_before,max_load_after,std_before,std_after"
         )
         .ok();
-        let round_files = Some(RoundFiles::create(&run_dir));
+        let round_files = Some(RoundFiles::create(&run_dir, dyn_smart.key_max()));
 
         Self {
             cfg,

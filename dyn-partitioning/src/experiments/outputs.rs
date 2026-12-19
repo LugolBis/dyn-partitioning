@@ -5,7 +5,10 @@
 //!   `MIGRATIONS_ROW_GROUP` rows, whatever the rounds.
 //! - `node_distribution.parquet`: the load of every node at the end of every round (after the
 //!   rebalancing). It is partitioned by round: row group `r` holds round `r` and only it, rows sorted
-//!   by `pnode_idx`, so one round is read without decoding the others.
+//!   by `pnode_idx`, so one round is read without decoding the others. `min_key` / `max_key` are the
+//!   first and last stored keys read clockwise (`DynSmart::stored_arc`): `min_key > max_key` when they
+//!   straddle key 0. The file metadata gives `key_max` (the ring is `[0, key_max]`) and
+//!   `key_order = ring` (files without it hold numeric extremes).
 //!
 //! Integers are delta encoded (no dictionary) and compressed with zstd: rounds and node indexes are
 //! runs or sequences, keys grow with `pnode_idx`.
@@ -19,7 +22,7 @@ use arrow::{
 use parquet::{
     arrow::ArrowWriter,
     basic::{Compression, Encoding, ZstdLevel},
-    file::properties::WriterProperties,
+    file::{metadata::KeyValue, properties::WriterProperties},
 };
 use smartnode::placement::Placement;
 
@@ -45,7 +48,8 @@ struct Table {
 }
 
 impl RoundFiles {
-    pub(super) fn create(run_dir: &Path) -> Self {
+    /// `key_max`: largest key of the ring of the run.
+    pub(super) fn create(run_dir: &Path, key_max: u64) -> Self {
         let migrations_schema = schema(&[
             ("round", DataType::UInt32, false),
             ("from", DataType::UInt32, false),
@@ -68,6 +72,7 @@ impl RoundFiles {
                 MIGRATIONS_FILE,
                 migrations_schema,
                 MIGRATIONS_ROW_GROUP,
+                Vec::new(),
             ),
             // a round is cut by `flush` only: never split it
             distribution: Table::create(
@@ -75,6 +80,10 @@ impl RoundFiles {
                 DISTRIBUTION_FILE,
                 distribution_schema,
                 usize::MAX,
+                vec![
+                    KeyValue::new("key_max".to_string(), key_max.to_string()),
+                    KeyValue::new("key_order".to_string(), "ring".to_string()),
+                ],
             ),
         }
     }
@@ -106,8 +115,7 @@ impl RoundFiles {
         // `get_loads` is the count of `node_stats`, kept up to date without walking the storages
         let loads = net.get_loads();
         let nodes = loads.len();
-        let extents: Vec<(Option<u64>, Option<u64>)> =
-            (0..nodes).map(|index| net.node_key_extent(index)).collect();
+        let arcs: Vec<_> = (0..nodes).map(|index| net.stored_arc(index)).collect();
         let columns: Vec<ArrayRef> = vec![
             Arc::new(UInt32Array::from(vec![round_value; nodes])),
             Arc::new(UInt32Array::from_iter_values((0..nodes).map(node_index))),
@@ -115,8 +123,12 @@ impl RoundFiles {
                 (0..nodes).map(|index| net.node_id(index)),
             )),
             Arc::new(UInt64Array::from(loads)),
-            Arc::new(UInt64Array::from_iter(extents.iter().map(|e| e.0))),
-            Arc::new(UInt64Array::from_iter(extents.iter().map(|e| e.1))),
+            Arc::new(UInt64Array::from_iter(
+                arcs.iter().map(|a| a.map(|a| a.lower)),
+            )),
+            Arc::new(UInt64Array::from_iter(
+                arcs.iter().map(|a| a.map(|a| a.upper)),
+            )),
         ];
         self.distribution.write(columns);
         self.distribution.flush();
@@ -139,8 +151,15 @@ fn schema(fields: &[(&str, DataType, bool)]) -> SchemaRef {
 }
 
 impl Table {
-    fn create(run_dir: &Path, name: &'static str, schema: SchemaRef, row_group: usize) -> Self {
+    fn create(
+        run_dir: &Path,
+        name: &'static str,
+        schema: SchemaRef,
+        row_group: usize,
+        metadata: Vec<KeyValue>,
+    ) -> Self {
         let properties = WriterProperties::builder()
+            .set_key_value_metadata((!metadata.is_empty()).then_some(metadata))
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
             .set_dictionary_enabled(false)
             .set_encoding(Encoding::DELTA_BINARY_PACKED)
@@ -229,7 +248,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut net = DynSmart::new(4, 8, 0, SmartStrategy::SuccessorOnly);
-        let mut files = RoundFiles::create(&dir);
+        let mut files = RoundFiles::create(&dir, net.key_max());
         let rounds: [Vec<u64>; 3] = [vec![], (0..40).map(|k| 250 - k % 3).collect(), vec![5, 70]];
         for (round, keys) in rounds.iter().enumerate() {
             net.ingest(1.05, keys.iter().copied().map(segment).collect());
@@ -246,6 +265,21 @@ mod tests {
         .metadata()
         .clone();
         assert_eq!(metadata.num_row_groups(), rounds.len());
+        let key_values: Vec<(String, Option<String>)> = metadata
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .map(|kv| (kv.key.clone(), kv.value.clone()))
+            .filter(|(key, _)| key.starts_with("key_"))
+            .collect();
+        assert_eq!(
+            key_values,
+            [
+                ("key_max".to_string(), Some("255".to_string())),
+                ("key_order".to_string(), Some("ring".to_string()))
+            ]
+        );
         assert!(
             metadata
                 .row_groups()
