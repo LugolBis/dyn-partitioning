@@ -1,10 +1,12 @@
 //! Les figures : une fonction par figure, qui renvoie un dessin prêt à enregistrer.
 
 mod distribution;
+mod histogram;
 mod migrations;
 mod run;
 
 pub use distribution::node_distribution;
+pub use histogram::node_histogram;
 pub use migrations::{MigrationPlot, migration_cost_per_round, migrations_per_round};
 pub use run::{amplification, benefit, cost_per_round, magnitude, overview, time};
 
