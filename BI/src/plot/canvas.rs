@@ -265,26 +265,36 @@ impl Canvas {
         )
     }
 
-    /// Encode l'image. `dpi` ne concerne que le PNG, les autres formats étant vectoriels.
-    pub fn encode(&self, format: ImageFormat, dpi: u32) -> Result<Vec<u8>> {
+    fn tree(&self) -> Result<usvg::Tree> {
         let options = usvg::Options {
             font_family: FONT_FAMILY.to_string(),
             fontdb: FONT_DB.clone(),
             ..Default::default()
         };
-        let tree = usvg::Tree::from_str(&self.to_svg(), &options)?;
+        Ok(usvg::Tree::from_str(&self.to_svg(), &options)?)
+    }
 
+    /// Pixels de l'image à `dpi`, sur fond blanc opaque (RGBA, l'alpha valant partout 255).
+    pub fn rasterize(&self, dpi: u32) -> Result<tiny_skia::Pixmap> {
+        self.rasterize_tree(&self.tree()?, dpi)
+    }
+
+    fn rasterize_tree(&self, tree: &usvg::Tree, dpi: u32) -> Result<tiny_skia::Pixmap> {
+        let scale = dpi as f32 / 72.0;
+        let pixels = |length: f64| (length as f32 * scale).round().max(1.0) as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(pixels(self.width), pixels(self.height))
+            .context("image trop grande")?;
+        pixmap.fill(tiny_skia::Color::WHITE);
+        let transform = tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(tree, transform, &mut pixmap.as_mut());
+        Ok(pixmap)
+    }
+
+    /// Encode l'image. `dpi` ne concerne que le PNG, les autres formats étant vectoriels.
+    pub fn encode(&self, format: ImageFormat, dpi: u32) -> Result<Vec<u8>> {
+        let tree = self.tree()?;
         match format {
-            ImageFormat::Png => {
-                let scale = dpi as f32 / 72.0;
-                let pixels = |length: f64| (length as f32 * scale).round().max(1.0) as u32;
-                let mut pixmap = tiny_skia::Pixmap::new(pixels(self.width), pixels(self.height))
-                    .context("image trop grande")?;
-                pixmap.fill(tiny_skia::Color::WHITE);
-                let transform = tiny_skia::Transform::from_scale(scale, scale);
-                resvg::render(&tree, transform, &mut pixmap.as_mut());
-                Ok(pixmap.encode_png()?)
-            }
+            ImageFormat::Png => Ok(self.rasterize_tree(&tree, dpi)?.encode_png()?),
             ImageFormat::Pdf => {
                 let page = svg2pdf::PageOptions { dpi: 72.0 };
                 svg2pdf::to_pdf(&tree, svg2pdf::ConversionOptions::default(), page)

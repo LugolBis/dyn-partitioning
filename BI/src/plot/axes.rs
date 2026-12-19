@@ -151,6 +151,28 @@ impl Layer {
         );
     }
 
+    /// Barres de hauteurs `heights` entre des bords consécutifs : `edges` a une valeur de plus.
+    /// Les barres de hauteur nulle ne sont pas tracées.
+    pub fn bars(
+        &mut self,
+        edges: Vec<f64>,
+        heights: Vec<f64>,
+        color: Color,
+        alpha: f64,
+        label: Option<&str>,
+    ) {
+        debug_assert_eq!(edges.len(), heights.len() + 1);
+        self.push(
+            Mark::Bars {
+                edges,
+                heights,
+                color,
+                alpha,
+            },
+            label.map(str::to_string),
+        );
+    }
+
     /// Histogramme de `values` sur les intervalles délimités par `edges`.
     pub fn histogram(
         &mut self,

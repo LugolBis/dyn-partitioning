@@ -91,6 +91,9 @@ pub struct Axis {
     pub limits: Option<(f64, f64)>,
     /// Graduations mineures à étiqueter (échelle log).
     pub minor_labels: &'static [f64],
+    /// Graduations imposées `(position, étiquette)`, par position croissante, à la place de celles
+    /// déduites de l'échelle (voir `fixed_ticks`).
+    pub fixed: Option<Vec<(f64, String)>>,
 }
 
 impl Axis {
@@ -101,7 +104,16 @@ impl Axis {
             format: Format::Plain,
             limits: None,
             minor_labels: &[],
+            fixed: None,
         }
+    }
+
+    /// Graduations imposées, par position croissante. Leurs positions pouvant être irrégulières,
+    /// seules sont gardées celles assez éloignées de la précédente pour que les étiquettes ne se
+    /// chevauchent pas.
+    pub fn fixed_ticks(mut self, ticks: Vec<(f64, String)>) -> Self {
+        self.fixed = Some(ticks);
+        self
     }
 
     pub fn log(mut self) -> Self {
@@ -150,6 +162,9 @@ impl Axis {
 
     /// Graduations dans `limits` ; `max_intervals` borne le nombre d'intervalles.
     pub fn ticks(&self, limits: (f64, f64), max_intervals: usize) -> Ticks {
+        if let Some(fixed) = &self.fixed {
+            return fixed_ticks(fixed, limits, max_intervals);
+        }
         match self.scale {
             Scale::Linear => {
                 let major = linear_ticks(limits, max_intervals);
@@ -240,6 +255,22 @@ impl Axis {
     }
 }
 
+/// Graduations de `fixed` dans `limits`, chacune à au moins `1 / max_intervals` de l'axe de la
+/// précédente.
+fn fixed_ticks(fixed: &[(f64, String)], (lo, hi): (f64, f64), max_intervals: usize) -> Ticks {
+    let gap = (hi - lo) / max_intervals.max(1) as f64;
+    let mut major: Vec<(f64, String)> = Vec::new();
+    for (value, label) in fixed.iter().filter(|(v, _)| (lo..=hi).contains(v)) {
+        if major.last().is_none_or(|(last, _)| value - last >= gap) {
+            major.push((*value, label.clone()));
+        }
+    }
+    Ticks {
+        major,
+        minor: Vec::new(),
+    }
+}
+
 /// Multiples d'un pas rond (1, 2, 2.5 ou 5 × 10ⁿ) : le plus petit qui donne au plus
 /// `max_intervals` intervalles.
 pub fn linear_ticks((lo, hi): (f64, f64), max_intervals: usize) -> Vec<f64> {
@@ -283,6 +314,23 @@ mod tests {
             linear_ticks((0.0, 1.02), 9),
             [0.0, 0.2, 0.4, 0.6, 0.8, 1.0].map(|v: f64| (v / 0.2).round() * 0.2)
         );
+    }
+
+    #[test]
+    fn fixed_ticks_do_not_overlap() {
+        let axis = Axis::new("").fixed_ticks(
+            [0.0, 1.0, 2.0, 50.0, 99.0, 100.0, 120.0]
+                .iter()
+                .map(|&v| (v, v.to_string()))
+                .collect(),
+        );
+        let values: Vec<f64> = axis
+            .ticks((0.0, 100.0), 4)
+            .major
+            .iter()
+            .map(|(v, _)| *v)
+            .collect();
+        assert_eq!(values, [0.0, 50.0, 99.0]);
     }
 
     #[test]
