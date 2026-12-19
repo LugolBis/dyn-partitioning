@@ -12,7 +12,10 @@ use bi::{
     rounds::load,
     summary::summary_text,
 };
-use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+use parquet::{
+    arrow::ArrowWriter,
+    file::{metadata::KeyValue, properties::WriterProperties},
+};
 
 fn write(name: &str, content: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -92,19 +95,61 @@ fn expected_migrations() -> Aggregate {
         .collect()
 }
 
-const DISTRIBUTION_COLUMNS: [(&str, DataType); 3] = [
-    ("round", DataType::UInt32),
-    ("pnode_idx", DataType::UInt32),
-    ("total_count", DataType::UInt64),
-];
+/// Une ligne de `node_distribution` : round, pnode_idx, node_id, total_count, min_key, max_key.
+type Node = (u32, u32, u64, u64, Option<u64>, Option<u64>);
 
-fn loads(counts: &[f64]) -> Vec<NodeLoad> {
-    counts
+/// Écrit `node_distribution.parquet`, un row group par élément de `groups`. Avec `key_max`, les
+/// métadonnées du simulateur (`min_key` / `max_key` dans le sens du ring), sinon un fichier ancien.
+fn write_distribution(path: &PathBuf, groups: &[Vec<Node>], key_max: Option<u64>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("round", DataType::UInt32, false),
+        Field::new("pnode_idx", DataType::UInt32, false),
+        Field::new("node_id", DataType::UInt64, false),
+        Field::new("total_count", DataType::UInt64, false),
+        Field::new("min_key", DataType::UInt64, true),
+        Field::new("max_key", DataType::UInt64, true),
+    ]));
+    let metadata = key_max.map(|key_max| {
+        vec![
+            KeyValue::new("key_max".to_string(), key_max.to_string()),
+            KeyValue::new("key_order".to_string(), "ring".to_string()),
+        ]
+    });
+    let properties = WriterProperties::builder()
+        .set_key_value_metadata(metadata)
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(path).unwrap(),
+        schema.clone(),
+        Some(properties),
+    )
+    .unwrap();
+    for group in groups {
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(UInt32Array::from_iter_values(group.iter().map(|n| n.0))),
+            Arc::new(UInt32Array::from_iter_values(group.iter().map(|n| n.1))),
+            Arc::new(UInt64Array::from_iter_values(group.iter().map(|n| n.2))),
+            Arc::new(UInt64Array::from_iter_values(group.iter().map(|n| n.3))),
+            Arc::new(UInt64Array::from_iter(group.iter().map(|n| n.4))),
+            Arc::new(UInt64Array::from_iter(group.iter().map(|n| n.5))),
+        ];
+        writer
+            .write(&RecordBatch::try_new(schema.clone(), arrays).unwrap())
+            .unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+/// Nodes 0, 1… de charges et de clés stockées données.
+fn loads(nodes: &[(f64, u64)]) -> Vec<NodeLoad> {
+    nodes
         .iter()
         .enumerate()
-        .map(|(i, &total_count)| NodeLoad {
+        .map(|(i, &(total_count, stored_keys))| NodeLoad {
             pnode_idx: i as u64,
             total_count,
+            stored_keys,
         })
         .collect()
 }
@@ -144,20 +189,30 @@ fn parquet_migrations_give_the_same_totals() {
     assert!(error.contains("colonne 'cost' manquante"), "{error}");
 }
 
+/// Ring [0, 255] de 3 nodes ; au dernier round, le node 2 possède [200, 255] ∪ [0, 9].
 #[test]
 fn node_distribution_is_read_round_by_round() {
     let dir = run_dir("parquet_distribution");
     let path = dir.join("node_distribution.parquet");
     // Lignes dans le désordre : chaque round est trié par pnode_idx à la lecture
-    write_parquet(
-        &path,
-        &DISTRIBUTION_COLUMNS,
-        &[
-            vec![vec![0, 0, 0], vec![0, 1, 2], vec![0, 0, 0]],
-            vec![vec![1, 1, 1], vec![2, 0, 1], vec![7, 1, 4]],
-            vec![vec![2, 2, 2], vec![0, 1, 2], vec![3, 4, 5]],
+    let groups = [
+        vec![
+            (0, 0, 84, 0, None, None),
+            (0, 2, 255, 2, Some(250), Some(251)),
+            (0, 1, 169, 0, None, None),
         ],
-    );
+        vec![
+            (1, 2, 255, 7, Some(240), Some(255)),
+            (1, 0, 84, 1, Some(80), Some(80)),
+            (1, 1, 169, 4, Some(100), Some(149)),
+        ],
+        vec![
+            (2, 0, 100, 3, Some(10), Some(99)),
+            (2, 1, 199, 4, Some(100), Some(199)),
+            (2, 2, 9, 5, Some(200), Some(3)),
+        ],
+    ];
+    write_distribution(&path, &groups, Some(255));
 
     let distribution = Distribution::open(&path).unwrap();
     assert_eq!(distribution.rounds(), 3);
@@ -165,15 +220,43 @@ fn node_distribution_is_read_round_by_round() {
         distribution.round(1).unwrap(),
         RoundLoads {
             round: 1,
-            nodes: loads(&[1.0, 4.0, 7.0])
+            nodes: loads(&[(1.0, 1), (4.0, 50), (7.0, 16)])
         }
     );
+    // L'arc stocké du node 2 passe par la clé 0 : 200..=255 puis 0..=3
     assert_eq!(
         load_final(&dir).unwrap(),
-        (Some(2), loads(&[3.0, 4.0, 5.0]))
+        (Some(2), loads(&[(3.0, 90), (4.0, 100), (5.0, 56 + 4)]))
     );
     let error = format!("{:#}", distribution.round(3).unwrap_err());
     assert!(error.contains("row group 3 absent"), "{error}");
+}
+
+/// Fichiers écrits avant les métadonnées : `min_key` / `max_key` sont les extrêmes numériques et
+/// `key_max` vient de `params.txt`.
+#[test]
+fn older_files_take_the_owned_arc_of_the_node_across_key_0() {
+    let dir = run_dir("old_parquet_distribution");
+    fs::write(
+        dir.join("params.txt"),
+        "num_nodes=3\nderived_bits: lx=3 ly=3 lt=2 ring_m=8\n",
+    )
+    .unwrap();
+    let path = dir.join("node_distribution.parquet");
+    write_distribution(
+        &path,
+        &[vec![
+            (0, 0, 100, 3, Some(10), Some(99)),
+            (0, 1, 199, 4, Some(100), Some(199)),
+            (0, 2, 9, 5, Some(3), Some(250)),
+        ]],
+        None,
+    );
+    // Le node 2 a des clés des deux côtés de 0 : son arc va de 199 (borne du node 1) à 9
+    assert_eq!(
+        load_final(&dir).unwrap(),
+        (Some(0), loads(&[(3.0, 90), (4.0, 100), (5.0, 57 + 10)]))
+    );
 
     // Sans Parquet, l'état final du CSV des anciens runs, sans numéro de round
     let old = run_dir("csv_distribution");
@@ -182,16 +265,22 @@ fn node_distribution_is_read_round_by_round() {
         "pnode_idx,node_id,total_count,min_key,max_key\n1,9,4,,\n0,5,3,1,5\n",
     )
     .unwrap();
-    assert_eq!(load_final(&old).unwrap(), (None, loads(&[3.0, 4.0])));
+    assert_eq!(
+        load_final(&old).unwrap(),
+        (None, loads(&[(3.0, 5), (4.0, 0)]))
+    );
 }
 
 #[test]
 fn a_row_group_holds_one_round() {
     let path = run_dir("mixed_rounds").join("node_distribution.parquet");
-    write_parquet(
+    write_distribution(
         &path,
-        &DISTRIBUTION_COLUMNS,
-        &[vec![vec![0, 1], vec![0, 1], vec![3, 4]]],
+        &[vec![
+            (0, 0, 10, 3, Some(1), Some(2)),
+            (1, 1, 20, 4, Some(11), Some(12)),
+        ]],
+        Some(255),
     );
     let error = format!(
         "{:#}",
@@ -204,14 +293,16 @@ fn a_row_group_holds_one_round() {
 }
 
 #[test]
-fn migration_errors_are_located() {
-    let path = write("invalid.csv", "round,cost\n0,1\n1,2\n2,x\n");
-    let error = format!("{:#}", aggregate_csv(&path, 2).unwrap_err());
-    assert!(error.ends_with("ligne 4 invalide : '2,x'"), "{error}");
-
-    let path = write("missing.csv", "round,from\n0,1\n");
-    let error = format!("{:#}", aggregate_csv(&path, 2).unwrap_err());
-    assert!(error.contains("colonne 'cost' manquante"), "{error}");
+fn the_histogram_of_a_round_is_drawn() {
+    let nodes = loads(&[(3.0, 90), (0.0, 0), (5.0, 60)]);
+    let png = bi::figures::node_histogram(&nodes, Some(7))
+        .encode(bi::plot::ImageFormat::Png, 72)
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    let pixels = bi::figures::node_histogram(&nodes, None)
+        .rasterize(72)
+        .unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (11 * 72, 6 * 72));
 }
 
 /// Texte de référence : sortie de la première version (Python) sur les mêmes rounds.
